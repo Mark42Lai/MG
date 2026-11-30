@@ -712,7 +712,26 @@ def _header(signal_date: date, counts: dict, shown: int) -> str:
     ]
     if counts.get("skipped_missing"):
         lines.append(f"資料不足排除 {counts['skipped_missing']} 檔")
+    if counts.get("unscanned"):
+        lines.append(f"未掃描 {counts['unscanned']} 檔（批次未完成，名單可能缺漏）")
     return "\n".join(lines)
+
+
+def build_incomplete_message(signal_date: date, counts: dict) -> list[str]:
+    """缺太多時不列排名，只說明還沒掃到的數量。"""
+    unscanned = int(counts.get("unscanned") or 0)
+    universe = int(counts.get("universe") or 0)
+    batches = counts.get("batches") or []
+    return [
+        "\n".join(
+            [
+                f"📊 {signal_date.isoformat()} 高控篩選",
+                f"掃描未完成：未掃描 {unscanned}/{universe} 檔，今日不列前 10。",
+                f"已記錄批次 {len(batches)} 班。",
+                _footer(),
+            ]
+        )
+    ]
 
 
 def _footer() -> str:
@@ -806,6 +825,7 @@ def build_payload(
         },
         "weights": dict(cfg.WEIGHTS),
         "units": dict(cfg.UNITS),
+        "ranked": bool(counts.get("ranked", True)),
         "stocks": stocks,
     }
 

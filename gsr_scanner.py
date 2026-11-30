@@ -19,6 +19,7 @@ import sys
 import time
 import warnings
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import pandas as pd
 import requests
@@ -27,6 +28,7 @@ import screen
 import screen_config as cfg
 from screen import (
     MarketDataError,
+    build_incomplete_message,
     build_messages,
     build_payload,
     capital_position,
@@ -37,6 +39,8 @@ from screen import (
     price_snapshot,
     render_json_block,
 )
+import scan_state
+from scan_state import BudgetExhausted, RequestBudget
 
 warnings.filterwarnings("ignore")
 
@@ -61,21 +65,27 @@ def require_env(name: str) -> str:
 
 
 class FinMindClient:
-    """同一個執行裡快取重複查詢，並在額度滿時停一下再重試同一筆。"""
+    """同一個執行裡快取重複查詢。分批時用 RequestBudget 停在免費額度以內。"""
 
-    def __init__(self, token: str):
+    def __init__(self, token: str, budget: RequestBudget | None = None, quota_wait_budget: int | None = None):
         from FinMind.data import DataLoader
 
         self.loader = DataLoader(token=token)
         self.token = token
         self.cache: dict = {}
         self.waited = 0
+        self.budget = budget
+        self.quota_wait_budget = (
+            cfg.QUOTA_WAIT_BUDGET_SECONDS if quota_wait_budget is None else quota_wait_budget
+        )
 
     def call(self, method: str, **kwargs):
         key = (method, tuple(sorted((item, "" if value is None else str(value)) for item, value in kwargs.items())))
         if key in self.cache:
             cached = self.cache[key]
             return cached.copy() if isinstance(cached, pd.DataFrame) else cached
+        if self.budget is not None:
+            self.budget.spend()
         while True:
             try:
                 frame = getattr(self.loader, method)(**kwargs)
@@ -84,6 +94,8 @@ class FinMindClient:
                 if not self._is_quota(error):
                     raise
                 self._wait(error)
+                if self.budget is not None:
+                    self.budget.spend()
         if cfg.REQUEST_PAUSE_SECONDS:
             time.sleep(cfg.REQUEST_PAUSE_SECONDS)
         self.cache[key] = frame
@@ -96,9 +108,9 @@ class FinMindClient:
         return "upper limit" in text or "上限" in str(error) or "too many requests" in text
 
     def _wait(self, error: Exception) -> None:
-        if self.waited >= cfg.QUOTA_WAIT_BUDGET_SECONDS:
+        if self.waited >= self.quota_wait_budget:
             raise QuotaExceeded(
-                f"FinMind 額度等待已達上限，掃描不完整，不發送 LINE：{error}"
+                f"FinMind 額度等待已達上限，這一班先停，剩下的下一班再掃：{error}"
             ) from error
         print("⏳ FinMind 額度已滿，60 秒後從同一筆查詢繼續", flush=True)
         time.sleep(cfg.QUOTA_WAIT_SECONDS)
@@ -108,7 +120,7 @@ class FinMindClient:
 def safe_fetch(client: FinMindClient, method: str, **kwargs):
     try:
         return client.call(method, **kwargs)
-    except (QuotaExceeded, MarketDataError):
+    except (QuotaExceeded, MarketDataError, BudgetExhausted):
         raise
     except Exception as error:
         stock_id = kwargs.get("stock_id", "")
@@ -156,6 +168,12 @@ def parse_cli():
     parser = argparse.ArgumentParser(description="高控突破前 10 基本面篩選")
     parser.add_argument("--dry-run", action="store_true", help="只印出訊息，不發送 LINE")
     parser.add_argument("--date", default="", help="交易日 YYYY-MM-DD")
+    parser.add_argument(
+        "--mode",
+        choices=("batch", "finalize"),
+        default="",
+        help="batch 只掃一班；finalize 收尾、排名、送 LINE",
+    )
     parser.add_argument(
         "--spot-check",
         nargs="+",
@@ -420,7 +438,11 @@ def send_line(messages: list[str]) -> None:
         print(f"✅ LINE 第 {index}/{len(messages)} 則已送出", flush=True)
 
 
-def open_client(official: bool) -> FinMindClient:
+def open_client(
+    official: bool,
+    budget: RequestBudget | None = None,
+    quota_wait_budget: int | None = None,
+) -> FinMindClient:
     token = os.environ.get("API_TOKEN", "").strip()
     if official and not token:
         raise RuntimeError("正式掃描需要 API_TOKEN")
@@ -429,7 +451,7 @@ def open_client(official: bool) -> FinMindClient:
         validate_token(token)
     else:
         print("ℹ️ 沒有 API_TOKEN，改走 FinMind 匿名額度（每小時約 300 次）", flush=True)
-    return FinMindClient(token)
+    return FinMindClient(token, budget=budget, quota_wait_budget=quota_wait_budget)
 
 
 def run_spot_check(client: FinMindClient, stock_ids: list[str], signal: date, names: dict) -> None:
@@ -569,6 +591,297 @@ def run_screen(client: FinMindClient, signal: date, *, dry_run: bool, official: 
     send_line(messages)
 
 
+def state_root() -> Path:
+    return Path(os.environ.get("SCAN_STATE_DIR", ".scan-state"))
+
+
+def cached_or_fetch(client, fundamentals, stock_id: str, kind: str, signal: date, method: str, **kwargs):
+    cached = scan_state.frame_from_cache(fundamentals, stock_id, kind, signal)
+    if cached is not None:
+        return cached
+    if client.budget is not None and not client.budget.can_spend(1):
+        raise BudgetExhausted()
+    frame = safe_fetch(client, method, stock_id=stock_id, **kwargs)
+    if frame is None:
+        return None
+    scan_state.store_frame(fundamentals, stock_id, kind, signal, frame)
+    return frame
+
+
+def _fail_attempt(stock: dict) -> None:
+    stock["attempts"] = int(stock.get("attempts") or 0) + 1
+    if stock["attempts"] >= 2:
+        stock["settled"] = True
+        stock["kind"] = "error"
+
+
+def process_stock(client, fundamentals, progress: dict, stock_id: str, signal: date) -> None:
+    stock = progress["stocks"].setdefault(stock_id, {})
+    if stock.get("settled"):
+        return
+    name = (progress.get("names") or {}).get(stock_id, "未知名稱")
+    if "price_checked" not in stock:
+        if client.budget is not None and not client.budget.can_spend(1):
+            raise BudgetExhausted()
+        start, end = price_window(signal)
+        frame = safe_fetch(
+            client,
+            "taiwan_stock_daily",
+            stock_id=stock_id,
+            start_date=start,
+            end_date=end,
+        )
+        if frame is None:
+            _fail_attempt(stock)
+            return
+        stock["attempts"] = 0
+        snapshot = price_snapshot(frame, signal)
+        stock["price_checked"] = True
+        stock["is_breakout"] = bool(snapshot and snapshot["is_breakout"])
+        if not stock["is_breakout"]:
+            stock["settled"] = True
+            stock["kind"] = "not_breakout"
+            return
+        stock["snapshot"] = snapshot
+    if not stock.get("is_breakout"):
+        stock["settled"] = True
+        stock["kind"] = "not_breakout"
+        return
+
+    snapshot = stock["snapshot"]
+    start, end = statement_window(signal)
+    balance = cached_or_fetch(
+        client,
+        fundamentals,
+        stock_id,
+        "balance",
+        signal,
+        "taiwan_stock_balance_sheet",
+        start_date=start,
+        end_date=end,
+    )
+    if balance is None:
+        _fail_attempt(stock)
+        return
+    stock["attempts"] = 0
+    capital = capital_position(balance, signal, snapshot.get("volume_today_shares"))
+    gate = judge_gate(
+        avg_lots=snapshot.get("avg20_lots"),
+        volume_ratio=snapshot.get("volume_ratio"),
+        capital_twd=capital["capital_twd"],
+        turnover_pct=capital["turnover_pct"],
+    )
+    if gate.status != "pass":
+        stock["settled"] = True
+        stock["kind"] = "gate_missing" if gate.status == "missing" else "gate_fail"
+        stock["gate_reasons"] = gate.reasons
+        print(f"突破 {stock_id} {name} 閘門 {gate.status} {' '.join(gate.reasons)}", flush=True)
+        return
+
+    frames = {"balance": balance}
+    dividend_start = (signal - timedelta(days=cfg.DIVIDEND_LOOKBACK_DAYS)).isoformat()
+    per_start = (signal - timedelta(days=cfg.VALUATION_MAX_AGE_DAYS + 10)).isoformat()
+    planned = (
+        ("income", "taiwan_stock_financial_statement", start, end),
+        ("cashflow", "taiwan_stock_cash_flows_statement", start, end),
+        ("revenue", "taiwan_stock_month_revenue", start, end),
+        ("dividend", "taiwan_stock_dividend", dividend_start, end),
+    )
+    missing_calls = 1  # 本益比每天都要重抓
+    for kind, _method, _start, _end in planned:
+        if scan_state.frame_from_cache(fundamentals, stock_id, kind, signal) is None:
+            missing_calls += 1
+    if client.budget is not None and not client.budget.can_spend(missing_calls):
+        raise BudgetExhausted()
+    for kind, method, kind_start, kind_end in planned:
+        frames[kind] = cached_or_fetch(
+            client,
+            fundamentals,
+            stock_id,
+            kind,
+            signal,
+            method,
+            start_date=kind_start,
+            end_date=kind_end,
+        )
+    if client.budget is not None and not client.budget.can_spend(1):
+        raise BudgetExhausted()
+    frames["per"] = safe_fetch(
+        client,
+        "taiwan_stock_per_pbr",
+        stock_id=stock_id,
+        start_date=per_start,
+        end_date=end,
+    )
+    raw = fundamentals_from_frames(frames, signal)
+    stock["row"] = make_scored_row(
+        {
+            "code": stock_id,
+            "name": name,
+            "close": snapshot["close"],
+            "hc": snapshot["hc"],
+            "breakout_pct": snapshot["breakout_pct"],
+            "volume_ratio": snapshot["volume_ratio"],
+            "avg20_lots": snapshot["avg20_lots"],
+            "volume_today_lots": snapshot["volume_today_lots"],
+            "capital_yi": capital["capital_yi"],
+            "capital_source": capital["capital_source"],
+            "capital_date": capital["capital_date"],
+            "shares_outstanding": capital["shares_outstanding"],
+            "turnover_pct": capital["turnover_pct"],
+        },
+        raw,
+    )
+    stock["settled"] = True
+    stock["kind"] = "pass"
+    print(f"✅ {stock_id} {name} 過關，基本面 {stock['row']['fundamentals_score']:.1f}", flush=True)
+
+
+def scan_pending(client, fundamentals, progress: dict, signal: date) -> str:
+    status = "ok"
+    note = ""
+    try:
+        for stock_id in scan_state.pending_ids(progress):
+            process_stock(client, fundamentals, progress, stock_id, signal)
+    except BudgetExhausted as error:
+        status = "budget"
+        note = str(error)
+        print(f"ℹ️ {note}", flush=True)
+    except QuotaExceeded as error:
+        status = "quota"
+        note = str(error)
+        print(f"ℹ️ {note}", flush=True)
+    return status if scan_state.pending_ids(progress) else "ok", note
+
+
+def run_batch(client: FinMindClient, signal: date, now: datetime) -> None:
+    root = state_root()
+    progress = scan_state.load_progress(root, signal)
+    fundamentals = scan_state.load_fundamentals(root)
+    status = "ok"
+    note = ""
+    try:
+        if not session_exists(client, signal):
+            status = "waiting_for_close"
+            note = "收盤價尚未進 FinMind，或不是交易日。這一班不掃描、不發送 LINE"
+            print(f"ℹ️ {note}", flush=True)
+            return
+        if not progress["universe"]:
+            stock_ids, names = load_universe(client)
+            progress["universe"] = stock_ids
+            progress["names"] = names
+            print(f"📋 四碼股票 {len(stock_ids)} 檔", flush=True)
+        pending = scan_state.pending_ids(progress)
+        print(
+            f"本班預算 {client.budget.limit if client.budget else '無'} 次，"
+            f"待處理 {len(pending)} / {len(progress['universe'])}",
+            flush=True,
+        )
+        status, note = scan_pending(client, fundamentals, progress, signal)
+        if status == "ok" and scan_state.pending_ids(progress):
+            status = "partial"
+    except BudgetExhausted as error:
+        status = "budget"
+        note = str(error)
+        print(f"ℹ️ {note}", flush=True)
+    except QuotaExceeded as error:
+        status = "quota"
+        note = str(error)
+        print(f"ℹ️ {note}", flush=True)
+    finally:
+        used = client.budget.used if client.budget else 0
+        scan_state.record_batch(progress, when=now, requests=used, status=status, note=note)
+        scan_state.save_state(root, progress, fundamentals)
+        print(
+            f"已存進度：待處理 {len(scan_state.pending_ids(progress))} 檔，"
+            f"本班請求 {used} 次",
+            flush=True,
+        )
+
+
+def run_finalize(client: FinMindClient, signal: date, now: datetime, *, dry_run: bool, official: bool) -> None:
+    root = state_root()
+    if not session_exists(client, signal):
+        print(f"ℹ️ {signal.isoformat()} 不是台股交易日或尚無收盤，不發送 LINE", flush=True)
+        payload = build_payload(
+            signal,
+            counts_dict(0, 0, 0, 0, 0, 0),
+            [],
+            dry_run=dry_run,
+            official=official,
+            reason="not_trading_day",
+        )
+        publish(signal, payload, [], official=official, top=[])
+        return
+    progress = scan_state.load_progress(root, signal)
+    fundamentals = scan_state.load_fundamentals(root)
+    try:
+        if not progress["universe"]:
+            stock_ids, names = load_universe(client)
+            progress["universe"] = stock_ids
+            progress["names"] = names
+        print(
+            f"收尾前待處理 {len(scan_state.pending_ids(progress))} / {len(progress['universe'])}",
+            flush=True,
+        )
+        scan_pending(client, fundamentals, progress, signal)
+        summary = scan_state.summarize(progress)
+    finally:
+        scan_state.save_state(root, progress, fundamentals)
+    top = screen.select_top(summary["passed"]) if summary["ranked"] else []
+    counts = counts_dict(
+        summary["breakouts"],
+        summary["skipped_missing"],
+        summary["failed_gate"],
+        summary["gate_pass"],
+        len(top),
+        summary["scan_errors"],
+    )
+    counts["unscanned"] = summary["unscanned"]
+    counts["universe"] = summary["universe"]
+    counts["ranked"] = summary["ranked"]
+    counts["batches"] = [
+        {key: batch[key] for key in ("at", "hour", "minute", "requests", "status", "pending_after", "note")}
+        for batch in summary["batches"]
+    ]
+    if not summary["ranked"]:
+        messages = build_incomplete_message(signal, counts)
+        payload = build_payload(
+            signal, counts, [], dry_run=dry_run, official=official, reason="incomplete"
+        )
+        payload["partial_pass_count"] = summary["gate_pass"]
+        payload["unscanned_ids"] = summary["unscanned_ids"]
+        publish(signal, payload, messages, official=official, top=[])
+    else:
+        reason = "ok" if top else "no_pass"
+        messages = build_messages(signal, counts, top)
+        payload = build_payload(
+            signal, counts, top, dry_run=dry_run, official=official, reason=reason
+        )
+        payload["unscanned_ids"] = summary["unscanned_ids"]
+        publish(signal, payload, messages, official=official, top=top)
+    if dry_run or not official:
+        print("\n不發送 LINE（dry-run 或不是正式收尾）", flush=True)
+        return
+    send_line(messages)
+
+
+def trade_date_for_mode(now: datetime, mode: str, requested: str) -> date | None:
+    if requested:
+        return datetime.strptime(requested, "%Y-%m-%d").date()
+    if mode == "batch":
+        trade = now.date() - timedelta(days=1) if now.hour < 12 else now.date()
+    else:
+        trade = scheduled_trade_date(now)
+        if trade is None:
+            print(f"{now.isoformat()} 不是 23:00 收尾時段", flush=True)
+            return None
+    if trade.weekday() >= 5:
+        print(f"{trade.isoformat()} 是週末，不掃描、不發送", flush=True)
+        return None
+    return trade
+
+
 def resolve_signal(client, args, now: datetime, event: str, dry_run: bool) -> date | None:
     requested = (args.date or os.environ.get("SCAN_TRADE_DATE", "")).strip()
     if event == "schedule" and not requested:
@@ -594,28 +907,53 @@ def resolve_signal(client, args, now: datetime, event: str, dry_run: bool) -> da
 def main() -> None:
     args = parse_cli()
     event = os.environ.get("GITHUB_EVENT_NAME", "")
-    dry_run = bool(args.dry_run or env_flag("DRY_RUN") or args.spot_check)
-    official = event in {"schedule", "workflow_dispatch"} and not dry_run
     if event == "push":
-        print("push 不掃描。每晚只由 23:00（台北）排程發送一則 LINE。", flush=True)
+        print("push 不掃描。只有 23:00 收尾會送出 LINE。", flush=True)
         return
-    if not dry_run and not official and event == "":
-        # 本機直接執行且沒有 DRY_RUN，仍視為要發送，但不當成 GitHub 正式產物。
-        pass
+    dry_run = bool(args.dry_run or env_flag("DRY_RUN") or args.spot_check)
     now = taipei_now()
-    client = open_client(official=official)
     if args.spot_check:
+        client = open_client(official=False)
         signal = resolve_signal(client, args, now, event, dry_run=True)
         if signal is None:
             return
         _, names = load_universe(client)
         run_spot_check(client, args.spot_check, signal, names)
         return
-    signal = resolve_signal(client, args, now, event, dry_run=dry_run)
+    mode = (args.mode or os.environ.get("SCAN_MODE", "")).strip().lower() or "finalize"
+    if mode not in {"batch", "finalize"}:
+        raise RuntimeError("SCAN_MODE 只能是 batch 或 finalize")
+    requested = (args.date or os.environ.get("SCAN_TRADE_DATE", "")).strip()
+    signal = trade_date_for_mode(now, mode, requested)
     if signal is None:
         return
-    # 本機直接執行不發送，避免誤推 LINE。正式發送只走 GitHub 排程或 workflow_dispatch。
-    run_screen(client, signal, dry_run=dry_run or event == "", official=official)
+    official = (
+        mode == "finalize"
+        and event in {"schedule", "workflow_dispatch"}
+        and not dry_run
+    )
+    if official:
+        age = (now.date() - signal).days
+        if age < 0 or age > 1:
+            raise RuntimeError("交易日太舊或在未來，停止以免誤送舊訊號。重算請設 DRY_RUN=1")
+    on_github = event in {"schedule", "workflow_dispatch"}
+    budget_limit = cfg.FINALIZER_RETRY_BUDGET if mode == "finalize" else cfg.BATCH_REQUEST_BUDGET
+    client = open_client(
+        official=on_github,
+        budget=RequestBudget(budget_limit),
+        quota_wait_budget=cfg.BATCH_QUOTA_WAIT_BUDGET_SECONDS,
+    )
+    if mode == "batch":
+        print(f"分批掃描 {signal.isoformat()}，這一班不發送 LINE", flush=True)
+        run_batch(client, signal, now)
+        return
+    run_finalize(
+        client,
+        signal,
+        now,
+        dry_run=dry_run or event == "",
+        official=official,
+    )
 
 
 if __name__ == "__main__":

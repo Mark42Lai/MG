@@ -111,10 +111,26 @@ UNITS = {
     "dividend_yield": "percent",
 }
 
-# FinMind 免費會員每小時有次數上限。打滿時每次先等一分鐘，最長再等這段時間。
+# FinMind 免費會員（有 token）每小時 600 次。沒有 token 約 300 次。
+# 文件：https://finmind.github.io/  （600/hour free registered token）
+FREE_TIER_HOURLY_LIMIT = 600
+# 每班整點半只用這麼多，把餘額留給 30 分鐘後的 23:00 收尾，也留給清單與重試。
+# 22:30 用完 450 次時，23:00 若仍落在同一個 60 分鐘視窗，最多再花 FINALIZER_RETRY_BUDGET。
+# 450 + 100 = 550，低於 600。想加大單班，先確認不會和下一班重疊。
+BATCH_REQUEST_BUDGET = 450
+FINALIZER_RETRY_BUDGET = 100
+# 未掃描超過全體的這個比例，23:00 只報告缺了多少，不把不完整名單當成前 10。
+UNSCANNED_RANK_FRACTION = 0.10
+# 同一筆資料隔夜可沿用，不必每晚重抓。本益比每天變，不進這個快取。
+STATEMENT_CACHE_DAYS = 75          # 資產負債表、損益、現金流量
+STATEMENT_MAX_PERIOD_LAG_DAYS = 140  # 最新一季比訊號日舊超過這個天數就重抓
+REVENUE_CACHE_DAYS = 28            # 月營收大約一個月抓一次
+DIVIDEND_CACHE_DAYS = 300          # 股利政策大約一年抓一次
 REQUEST_PAUSE_SECONDS = 0.15
 QUOTA_WAIT_SECONDS = 60
-QUOTA_WAIT_BUDGET_SECONDS = 5 * 60 * 60
+# 分批時不要在同一班裡空等額度恢復，否則會擋住下一班和 23:00 收尾。
+BATCH_QUOTA_WAIT_BUDGET_SECONDS = 0
+QUOTA_WAIT_BUDGET_SECONDS = 60
 
 # LINE 單則文字上限 5000，留一點餘裕。超過就拆成兩則，不再拆第三則。
 LINE_TEXT_LIMIT = 4800

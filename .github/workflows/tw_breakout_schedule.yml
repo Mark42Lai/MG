@@ -1,18 +1,29 @@
-# 唯一會送出晚間 LINE 的排程。舊的每小時分批，以及 push scan_request.json，都已拿掉。
+# 分批掃描不送 LINE。只有 23:00（台北）收尾會送一則。
+# 進度放在 Actions cache（.scan-state），不提交到公開倉庫。
 name: 台灣高控前十篩選
 on:
   schedule:
-    # 15:00 UTC = 23:00 Asia/Taipei。GitHub 可能晚數分鐘到數小時才啟動。
+    # 14:30–22:30 Asia/Taipei，每小時一班。收盤價若還沒進 FinMind，該班只做探測。
+    - cron: '30 6-14 * * 1-5'
+    # 23:00 Asia/Taipei：補掃一點、排名、送 LINE、上傳 top10 JSON。
     - cron: '0 15 * * 1-5'
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'batch 只掃一班；finalize 收尾並可送 LINE'
+        required: true
+        default: finalize
+        type: choice
+        options:
+          - batch
+          - finalize
       trade_date:
-        description: '交易日 YYYY-MM-DD，空白則用最近交易日'
+        description: '交易日 YYYY-MM-DD，空白則用排程規則'
         required: false
         default: ''
         type: string
       dry_run:
-        description: '只印出訊息與 JSON，不發送 LINE'
+        description: '收尾時只印出訊息與 JSON，不發送 LINE'
         required: false
         default: false
         type: boolean
@@ -23,9 +34,9 @@ concurrency:
   group: taiwan-evening-scan
   cancel-in-progress: false
 jobs:
-  run-script:
+  scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,7 +44,16 @@ jobs:
           python-version: '3.11'
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Screen breakouts and rank the top 10
+      - name: Prepare state directory
+        run: mkdir -p .scan-state
+      - name: Restore scan state
+        uses: actions/cache/restore@v4
+        with:
+          path: .scan-state
+          key: hc-state-${{ github.run_id }}
+          restore-keys: |
+            hc-state-
+      - name: Screen one batch or finalize
         id: screen
         env:
           API_TOKEN: ${{ secrets.API_TOKEN }}
@@ -41,8 +61,16 @@ jobs:
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
           SCAN_TRADE_DATE: ${{ github.event_name == 'workflow_dispatch' && inputs.trade_date || '' }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '0' }}
+          SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (github.event.schedule == '0 15 * * 1-5' && 'finalize' || 'batch') }}
+          SCAN_STATE_DIR: .scan-state
           TOP10_JSON_PATH: ${{ runner.temp }}/top10.json
         run: python -u gsr_scanner.py
+      - name: Save scan state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .scan-state
+          key: hc-state-${{ github.run_id }}
       - name: Upload top 10 JSON
         if: success() && steps.screen.outputs.json_path != ''
         uses: actions/upload-artifact@v4

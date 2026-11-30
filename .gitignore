@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 run-output/
 top10-*.json
+.scan-state/
