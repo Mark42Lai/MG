@@ -1,3 +1,5 @@
+# 此檔在倉庫根目錄，不在 .github/workflows，GitHub Actions 不會執行。
+# 正式排程是 .github/workflows/tw_breakout_schedule.yml（週一至週五 15:00 UTC，台北 23:00）。
 name: Run GSR Scan
 
 on:

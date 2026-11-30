@@ -1,22 +1,31 @@
-name: Run GSR Scan
+# 唯一會送出晚間 LINE 的排程。舊的每小時分批，以及 push scan_request.json，都已拿掉。
+name: 台灣高控前十篩選
 on:
   schedule:
-    # Poll all UTC hours; determine due batches from the actual Asia/Taipei clock.
-    - cron: '15 * * * *'
+    # 15:00 UTC = 23:00 Asia/Taipei。GitHub 可能晚數分鐘到數小時才啟動。
+    - cron: '0 15 * * 1-5'
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'scan_request.json'
+    inputs:
+      trade_date:
+        description: '交易日 YYYY-MM-DD，空白則用最近交易日'
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: '只印出訊息與 JSON，不發送 LINE'
+        required: false
+        default: false
+        type: boolean
 permissions:
-  contents: write
+  contents: read
+  actions: write
 concurrency:
   group: taiwan-evening-scan
   cancel-in-progress: false
 jobs:
   run-script:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,11 +33,21 @@ jobs:
           python-version: '3.11'
       - name: Install dependencies
         run: pip install -r requirements.txt
-      - name: Recover due Taiwan evening batches
+      - name: Screen breakouts and rank the top 10
+        id: screen
         env:
           API_TOKEN: ${{ secrets.API_TOKEN }}
           LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-          GH_TOKEN: ${{ github.token }}
-          SCAN_REQUEST_FILE: ${{ github.event_name == 'push' && 'scan_request.json' || '' }}
-        run: python -u evening_scan.py
+          SCAN_TRADE_DATE: ${{ github.event_name == 'workflow_dispatch' && inputs.trade_date || '' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '0' }}
+          TOP10_JSON_PATH: ${{ runner.temp }}/top10.json
+        run: python -u gsr_scanner.py
+      - name: Upload top 10 JSON
+        if: success() && steps.screen.outputs.json_path != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.screen.outputs.artifact_name }}
+          path: ${{ steps.screen.outputs.json_path }}
+          retention-days: 14
+          if-no-files-found: error

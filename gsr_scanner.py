@@ -1,664 +1,626 @@
-import os
+"""台股高控突破：量化閘門後依基本面分數取前 10，晚上送一則 LINE。
+
+資料都來自 FinMind。股本用資產負債表 OrdinaryShare（普通股股本，元）除以面額
+換算股數，對應 TradingView 的 COMMON_STOCK_PAR。細節與可調參數在 screen_config.py。
+
+環境變數：
+  API_TOKEN, LINE_TOKEN, LINE_USER_ID  來自 GitHub Actions secrets
+  DRY_RUN=1                            只印訊息，不發送 LINE
+  SCAN_TRADE_DATE=YYYY-MM-DD           指定交易日
+  TOP10_JSON_PATH                      結果 JSON 寫入這個路徑（不要提交到 git）
+"""
+
+from __future__ import annotations
+
 import argparse
-import warnings
+import json
+import os
+import sys
 import time
-from datetime import datetime, timedelta, timezone
+import warnings
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import requests
-from FinMind.data import DataLoader
+
+import screen
+import screen_config as cfg
+from screen import (
+    MarketDataError,
+    build_messages,
+    build_payload,
+    capital_position,
+    format_breakdown,
+    fundamentals_from_frames,
+    judge_gate,
+    make_scored_row,
+    price_snapshot,
+    render_json_block,
+)
 
 warnings.filterwarnings("ignore")
 
+TAIPEI = timezone(timedelta(hours=8))
 
-# =====================================================
-# ① GitHub Repository Secrets
-#
-# GitHub Secrets 名稱：
-# API_TOKEN
-# LINE_TOKEN
-# LINE_USER_ID
-# =====================================================
 
-def get_required_env(name: str) -> str:
+class QuotaExceeded(RuntimeError):
+    pass
+
+
+def env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "y"}
+
+
+def require_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
-
     if not value:
         raise RuntimeError(
-            f"找不到環境變數 {name}。\n"
-            "請確認 GitHub Actions workflow 已傳入對應的 Repository Secret。"
+            f"找不到環境變數 {name}。請在 GitHub Actions 傳入對應的 Repository Secret。"
         )
-
     return value
 
 
-API_TOKEN = get_required_env("API_TOKEN")
-LINE_TOKEN = get_required_env("LINE_TOKEN")
-LINE_USER_ID = get_required_env("LINE_USER_ID")
+class FinMindClient:
+    """同一個執行裡快取重複查詢，並在額度滿時停一下再重試同一筆。"""
 
+    def __init__(self, token: str):
+        from FinMind.data import DataLoader
 
-# LINE 的 Authorization Header 不能包含中文
-try:
-    LINE_TOKEN.encode("ascii")
-except UnicodeEncodeError as error:
-    raise RuntimeError(
-        "LINE_TOKEN 含有中文字元。\n"
-        "請確認程式已刪除「你的_LINE_Token」之類的提示文字，"
-        "並確認 GitHub Secret LINE_TOKEN 儲存的是真正 Channel access token。"
-    ) from error
+        self.loader = DataLoader(token=token)
+        self.token = token
+        self.cache: dict = {}
+        self.waited = 0
 
-
-# =====================================================
-# ② 策略設定
-# =====================================================
-
-WINDOW = 12
-LOOKBACK_DAYS = 450
-
-
-
-class QuotaAwareDataLoader(DataLoader):
-    """Resume the same request when the FinMind hourly quota recovers."""
-
-    def __init__(self):
-        super().__init__()
-        self.quota_wait_seconds = 0
-
-    def _with_quota_wait(self, call, *args, **kwargs):
+    def call(self, method: str, **kwargs):
+        key = (method, tuple(sorted((item, "" if value is None else str(value)) for item, value in kwargs.items())))
+        if key in self.cache:
+            cached = self.cache[key]
+            return cached.copy() if isinstance(cached, pd.DataFrame) else cached
         while True:
             try:
-                return call(*args, **kwargs)
+                frame = getattr(self.loader, method)(**kwargs)
+                break
             except Exception as error:
-                if "Requests reach the upper limit" not in str(error):
+                if not self._is_quota(error):
                     raise
-                if self.quota_wait_seconds >= 75 * 60:
-                    raise RuntimeError(
-                        f"Requests reach the upper limit; waited 75 minutes: {error}"
-                    ) from error
-                print("⏳ FinMind 額度已滿，60 秒後從同一筆查詢繼續", flush=True)
-                time.sleep(60)
-                self.quota_wait_seconds += 60
+                self._wait(error)
+        if cfg.REQUEST_PAUSE_SECONDS:
+            time.sleep(cfg.REQUEST_PAUSE_SECONDS)
+        self.cache[key] = frame
+        if isinstance(frame, pd.DataFrame):
+            return frame.copy()
+        return frame
 
-    def taiwan_stock_daily(self, *args, **kwargs):
-        return self._with_quota_wait(super().taiwan_stock_daily, *args, **kwargs)
+    def _is_quota(self, error: Exception) -> bool:
+        text = str(error).lower()
+        return "upper limit" in text or "上限" in str(error) or "too many requests" in text
 
-    def taiwan_stock_info(self, *args, **kwargs):
-        return self._with_quota_wait(super().taiwan_stock_info, *args, **kwargs)
-
-
-# =====================================================
-# ③ 執行參數
-# =====================================================
-
-parser = argparse.ArgumentParser()
-
-parser.add_argument(
-    "--offset",
-    type=int,
-    default=0,
-    help="從排序後股票清單的第幾檔開始掃描",
-)
-
-parser.add_argument(
-    "--limit",
-    type=int,
-    default=100,
-    help="本次掃描股票數量",
-)
-
-args = parser.parse_args()
+    def _wait(self, error: Exception) -> None:
+        if self.waited >= cfg.QUOTA_WAIT_BUDGET_SECONDS:
+            raise QuotaExceeded(
+                f"FinMind 額度等待已達上限，掃描不完整，不發送 LINE：{error}"
+            ) from error
+        print("⏳ FinMind 額度已滿，60 秒後從同一筆查詢繼續", flush=True)
+        time.sleep(cfg.QUOTA_WAIT_SECONDS)
+        self.waited += cfg.QUOTA_WAIT_SECONDS
 
 
-# =====================================================
-# ④ 顯示環境變數讀取結果
-# =====================================================
+def safe_fetch(client: FinMindClient, method: str, **kwargs):
+    try:
+        return client.call(method, **kwargs)
+    except (QuotaExceeded, MarketDataError):
+        raise
+    except Exception as error:
+        stock_id = kwargs.get("stock_id", "")
+        print(
+            f"⚠️ {method} {stock_id} 失敗：{type(error).__name__}: {error}",
+            flush=True,
+        )
+        return None
 
-def show_environment_status() -> None:
-    print("✅ 已成功讀取 GitHub Actions Secrets")
-    print(f"✅ API_TOKEN 長度：{len(API_TOKEN)}")
-    print(f"✅ LINE_TOKEN 長度：{len(LINE_TOKEN)}")
-    print(f"✅ LINE_USER_ID：{LINE_USER_ID[:6]}***")
 
-
-# =====================================================
-# ⑤ 取得台灣日期
-# =====================================================
-
-def validate_finmind_token() -> None:
-    # The SDK treats HTTP 200 as login success even when the JSON status is 400.
+def validate_token(token: str) -> None:
     response = requests.get(
         "https://api.web.finmindtrade.com/v2/user_info",
-        headers={"Authorization": f"Bearer {API_TOKEN}"},
+        headers={"Authorization": f"Bearer {token}"},
         timeout=30,
     )
     response.raise_for_status()
     info = response.json()
     if not isinstance(info, dict) or str(info.get("status", 200)) != "200":
         raise RuntimeError(
-            "FinMind API_TOKEN 驗證失敗，請重新取得 FinMind Token，"
-            "並更新 GitHub Repository Secret API_TOKEN；本次未掃描或發送 LINE"
+            "FinMind API_TOKEN 驗證失敗。請更新 GitHub Secret API_TOKEN；本次不掃描、不發送 LINE"
         )
-    print("✅ FinMind Token 驗證成功")
+    print("✅ FinMind Token 驗證成功", flush=True)
 
 
-def get_taiwan_today():
-    taiwan_timezone = timezone(timedelta(hours=8))
-    return datetime.now(taiwan_timezone).date()
+def taipei_now() -> datetime:
+    return datetime.now(TAIPEI)
 
 
-def scheduled_trade_date(now_taiwan: datetime, offset: int):
-    """Allow delayed batches during the same Taiwan trading evening."""
-    if offset not in range(0, 2281, 380):
-        raise RuntimeError(f"未知掃描批次 offset={offset}")
+def scheduled_trade_date(now: datetime) -> date | None:
+    """23:00 以後算當天；過了午夜、早上 8 點前算前一個日曆日（排程遲到）。"""
+    # 排程若拖過午夜，中午以前仍算前一個交易日；中午以後不再補掃，避免白天重送。
+    if now.hour >= 23:
+        trade = now.date()
+    elif now.hour < 12:
+        trade = now.date() - timedelta(days=1)
+    else:
+        return None
+    if trade.weekday() >= 5:
+        return None
+    return trade
 
-    scheduled_time = now_taiwan.replace(
-        hour=17 + offset // 380,
-        minute=15,
-        second=0,
-        microsecond=0,
+
+def parse_cli():
+    parser = argparse.ArgumentParser(description="高控突破前 10 基本面篩選")
+    parser.add_argument("--dry-run", action="store_true", help="只印出訊息，不發送 LINE")
+    parser.add_argument("--date", default="", help="交易日 YYYY-MM-DD")
+    parser.add_argument(
+        "--spot-check",
+        nargs="+",
+        default=[],
+        help="只計算這幾檔的均量、股本、週轉率與基本面，不發送",
     )
-    # GitHub 排程可能延遲數小時；當晚仍可補掃。
-    # 清晨早於該批預定時刻，不能當作今天的批次或重送昨天訊號。
-    if now_taiwan < scheduled_time or now_taiwan.weekday() >= 5:
-        raise RuntimeError(
-            "目前不在本批的台灣交易日晚間時段，本批停止，避免重送前一日訊號"
-        )
-
-    delay = now_taiwan - scheduled_time
-    if delay >= timedelta(hours=1):
-        print(f"ℹ️ 排程延遲 {delay}，仍在當晚，繼續掃描 {scheduled_time.date()}")
-
-    return scheduled_time.date()
+    return parser.parse_args()
 
 
-# =====================================================
-# ⑥ 尋找最近交易日
-# =====================================================
-
-def get_latest_trade_date(data_loader: DataLoader, check_date=None):
-    check_date = check_date or get_taiwan_today()
-
-    for _ in range(10):
-        next_date = check_date + timedelta(days=1)
-
-        df = data_loader.taiwan_stock_daily(
-            stock_id="2330",
-            start_date=check_date.isoformat(),
-            end_date=next_date.isoformat(),
-        )
-
-        if not df.empty:
-            return check_date
-
-        check_date -= timedelta(days=1)
-
-    raise RuntimeError("找不到最近十天的台股交易日")
+def session_exists(client: FinMindClient, day: date) -> bool:
+    frame = safe_fetch(
+        client,
+        "taiwan_stock_daily",
+        stock_id="2330",
+        start_date=day.isoformat(),
+        end_date=(day + timedelta(days=1)).isoformat(),
+    )
+    if frame is None or frame.empty or "close" not in frame.columns:
+        return False
+    days = frame["date"].map(screen.parse_day)
+    closes = pd.to_numeric(frame["close"], errors="coerce")
+    return bool(((days == day) & (closes > 0)).any())
 
 
-# =====================================================
-# ⑦ LINE 訊息切割
-# =====================================================
+def find_latest_session(client: FinMindClient, start: date) -> date:
+    day = start
+    for _ in range(12):
+        if session_exists(client, day):
+            return day
+        day -= timedelta(days=1)
+    raise RuntimeError("找不到最近的台股交易日")
 
-def split_line_messages(messages, max_length=4800):
-    batches = []
-    current_batch = ""
 
-    for message in messages:
-        if not current_batch:
-            current_batch = message
+def load_universe(client: FinMindClient):
+    info = client.call("taiwan_stock_info")
+    if info is None or info.empty:
+        raise RuntimeError("FinMind 沒有回傳股票清單")
+    frame = info.copy()
+    frame["stock_id"] = frame["stock_id"].astype(str).str.strip()
+    frame["stock_name"] = frame["stock_name"].astype(str).str.strip()
+    frame = frame.loc[frame["stock_id"].str.fullmatch(r"[1-9][0-9]{3}")].copy()
+    frame = frame.sort_values("stock_id").drop_duplicates("stock_id", keep="first")
+    names = dict(zip(frame["stock_id"], frame["stock_name"]))
+    return frame["stock_id"].tolist(), names
+
+
+def price_window(signal: date):
+    start = (signal - timedelta(days=cfg.LOOKBACK_DAYS)).isoformat()
+    end = (signal + timedelta(days=1)).isoformat()
+    return start, end
+
+
+def statement_window(signal: date):
+    start = (signal - timedelta(days=cfg.FUNDAMENTAL_LOOKBACK_DAYS)).isoformat()
+    return start, signal.isoformat()
+
+
+def fetch_balance(client: FinMindClient, stock_id: str, signal: date):
+    start, end = statement_window(signal)
+    return safe_fetch(
+        client,
+        "taiwan_stock_balance_sheet",
+        stock_id=stock_id,
+        start_date=start,
+        end_date=end,
+    )
+
+
+def fetch_fundamentals(client: FinMindClient, stock_id: str, signal: date, balance):
+    start, end = statement_window(signal)
+    dividend_start = (signal - timedelta(days=cfg.DIVIDEND_LOOKBACK_DAYS)).isoformat()
+    per_start = (signal - timedelta(days=cfg.VALUATION_MAX_AGE_DAYS + 10)).isoformat()
+    return {
+        "balance": balance,
+        "income": safe_fetch(
+            client,
+            "taiwan_stock_financial_statement",
+            stock_id=stock_id,
+            start_date=start,
+            end_date=end,
+        ),
+        "cashflow": safe_fetch(
+            client,
+            "taiwan_stock_cash_flows_statement",
+            stock_id=stock_id,
+            start_date=start,
+            end_date=end,
+        ),
+        "revenue": safe_fetch(
+            client,
+            "taiwan_stock_month_revenue",
+            stock_id=stock_id,
+            start_date=start,
+            end_date=end,
+        ),
+        "dividend": safe_fetch(
+            client,
+            "taiwan_stock_dividend",
+            stock_id=stock_id,
+            start_date=dividend_start,
+            end_date=end,
+        ),
+        "per": safe_fetch(
+            client,
+            "taiwan_stock_per_pbr",
+            stock_id=stock_id,
+            start_date=per_start,
+            end_date=end,
+        ),
+    }
+
+
+def scan_breakouts(client, stock_ids, names, signal: date):
+    start, end = price_window(signal)
+    found = []
+    errors = []
+    for index, stock_id in enumerate(stock_ids, start=1):
+        print(f"[{index}/{len(stock_ids)}] 掃描 {stock_id}", flush=True)
+        try:
+            frame = safe_fetch(
+                client,
+                "taiwan_stock_daily",
+                stock_id=stock_id,
+                start_date=start,
+                end_date=end,
+            )
+            if frame is None:
+                errors.append(stock_id)
+                continue
+            snapshot = price_snapshot(frame, signal)
+        except (QuotaExceeded, MarketDataError):
+            raise
+        except Exception as error:
+            print(f"⚠️ {stock_id} 日線失敗：{type(error).__name__}: {error}", flush=True)
+            errors.append(stock_id)
             continue
-
-        combined = current_batch + "\n\n" + message
-
-        if len(combined) <= max_length:
-            current_batch = combined
-        else:
-            batches.append(current_batch)
-            current_batch = message
-
-    if current_batch:
-        batches.append(current_batch)
-
-    return batches
+        if snapshot is None or not snapshot["is_breakout"]:
+            continue
+        found.append((stock_id, names.get(stock_id, "未知名稱"), snapshot))
+        print(f"✅ {stock_id} 今日首度突破高控", flush=True)
+    return found, errors
 
 
-# =====================================================
-# ⑧ 發送 LINE 訊息
-# =====================================================
+def evaluate_breakouts(client, breakouts, signal: date):
+    passed = []
+    skipped = 0
+    failed = 0
+    for stock_id, name, snapshot in breakouts:
+        balance = fetch_balance(client, stock_id, signal)
+        capital = capital_position(balance, signal, snapshot["volume_today_shares"])
+        gate = judge_gate(
+            avg_lots=snapshot["avg20_lots"],
+            volume_ratio=snapshot["volume_ratio"],
+            capital_twd=capital["capital_twd"],
+            turnover_pct=capital["turnover_pct"],
+        )
+        ratio = snapshot["volume_ratio"]
+        avg_lots = snapshot["avg20_lots"]
+        capital_yi = capital["capital_yi"]
+        turnover = capital["turnover_pct"]
+        print(
+            f"突破 {stock_id} {name}"
+            f" 量比 {ratio if ratio is not None else '—'}"
+            f" 均量 {avg_lots if avg_lots is not None else '—'}"
+            f" 股本 {capital_yi if capital_yi is not None else '—'}億"
+            f" 週轉 {turnover if turnover is not None else '—'}%"
+            f" → {gate.status} {' '.join(gate.reasons)}",
+            flush=True,
+        )
+        if gate.status == "missing":
+            skipped += 1
+            continue
+        if gate.status != "pass":
+            failed += 1
+            continue
+        frames = fetch_fundamentals(client, stock_id, signal, balance)
+        raw = fundamentals_from_frames(frames, signal)
+        base = {
+            "code": stock_id,
+            "name": name,
+            "close": snapshot["close"],
+            "hc": snapshot["hc"],
+            "breakout_pct": snapshot["breakout_pct"],
+            "volume_ratio": snapshot["volume_ratio"],
+            "avg20_lots": snapshot["avg20_lots"],
+            "volume_today_lots": snapshot["volume_today_lots"],
+            "capital_yi": capital["capital_yi"],
+            "capital_source": capital["capital_source"],
+            "capital_date": capital["capital_date"],
+            "shares_outstanding": capital["shares_outstanding"],
+            "turnover_pct": capital["turnover_pct"],
+        }
+        passed.append(make_scored_row(base, raw))
+    return passed, skipped, failed
 
-def send_line_message(user_id: str, message: str) -> bool:
-    print("\n📤 準備發送 LINE 訊息：")
-    print(message)
 
+def set_github_output(key: str, value: str) -> None:
+    path = os.environ.get("GITHUB_OUTPUT", "").strip()
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(f"{key}={value}\n")
+
+
+def result_path(signal: date) -> str:
+    override = os.environ.get("TOP10_JSON_PATH", "").strip()
+    if override:
+        return override
+    directory = os.environ.get("RUNNER_TEMP") or os.environ.get("TMPDIR") or "/tmp"
+    return os.path.join(directory, f"top10-{signal.strftime('%Y%m%d')}.json")
+
+
+def publish(signal: date, payload: dict, messages: list[str], *, official: bool, top: list[dict]) -> str:
+    for index, message in enumerate(messages, start=1):
+        print(f"\n----- LINE {index}/{len(messages)} -----", flush=True)
+        print(message, flush=True)
+    print("\n" + render_json_block(payload), flush=True)
+    if top:
+        print("\n----- 前段分數拆解 -----", flush=True)
+        for item in top[:3]:
+            print(format_breakdown(item), flush=True)
+            print("", flush=True)
+    path = result_path(signal)
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    compact = signal.strftime("%Y%m%d")
+    artifact = f"top10-{compact}" if official else f"top10-{compact}-dryrun"
+    set_github_output("json_path", path)
+    set_github_output("trade_date", compact)
+    set_github_output("artifact_name", artifact)
+    set_github_output("official", "1" if official else "0")
+    print(f"JSON 檔：{path}", flush=True)
+    return path
+
+
+def send_line(messages: list[str]) -> None:
+    token = require_env("LINE_TOKEN")
+    user_id = require_env("LINE_USER_ID")
+    try:
+        token.encode("ascii")
+    except UnicodeEncodeError as error:
+        raise RuntimeError("LINE_TOKEN 含有非 ASCII 字元，無法放進 Authorization") from error
     url = "https://api.line.me/v2/bot/message/push"
-
     headers = {
-        "Authorization": f"Bearer {LINE_TOKEN}",
+        "Authorization": f"Bearer {token}",
         "Content-Type": "application/json; charset=UTF-8",
     }
-
-    payload = {
-        "to": user_id,
-        "messages": [
-            {
-                "type": "text",
-                "text": message,
-            }
-        ],
-    }
-
-    try:
+    for index, message in enumerate(messages, start=1):
         response = requests.post(
             url,
             headers=headers,
-            json=payload,
+            json={"to": user_id, "messages": [{"type": "text", "text": message}]},
             timeout=30,
         )
-
-    except UnicodeEncodeError as error:
-        raise RuntimeError(
-            "LINE_TOKEN 含有中文或其他不合法字元，"
-            "無法放入 Authorization Header。"
-        ) from error
-
-    except requests.RequestException as error:
-        print(f"❌ LINE API 連線失敗：{error}")
-        return False
-
-    if response.status_code == 200:
-        print("✅ LINE 訊息發送成功")
-        return True
-
-    print(f"❌ LINE 訊息發送失敗：{response.status_code}")
-    print(response.text)
-
-    return False
+        if response.status_code != 200:
+            print(f"❌ LINE 第 {index} 則失敗：{response.status_code} {response.text}", flush=True)
+            raise RuntimeError("LINE 訊息發送失敗")
+        print(f"✅ LINE 第 {index}/{len(messages)} 則已送出", flush=True)
 
 
-# =====================================================
-# ⑨ 取得股票名稱
-# =====================================================
-
-def get_stock_name(stock_list: pd.DataFrame, stock_id: str) -> str:
-    matches = stock_list.loc[
-        stock_list["stock_id"] == stock_id,
-        "stock_name",
-    ]
-
-    if matches.empty:
-        return "未知名稱"
-
-    return str(matches.iloc[0])
+def open_client(official: bool) -> FinMindClient:
+    token = os.environ.get("API_TOKEN", "").strip()
+    if official and not token:
+        raise RuntimeError("正式掃描需要 API_TOKEN")
+    if token:
+        print(f"✅ 已讀取 API_TOKEN（長度 {len(token)}）", flush=True)
+        validate_token(token)
+    else:
+        print("ℹ️ 沒有 API_TOKEN，改走 FinMind 匿名額度（每小時約 300 次）", flush=True)
+    return FinMindClient(token)
 
 
-# =====================================================
-# ⑩ 掃描單一股票
-# =====================================================
-
-def scan_stock(
-    data_loader: DataLoader,
-    stock_list: pd.DataFrame,
-    stock_id: str,
-    start_date: str,
-    end_date: str,
-    signal_date: str,
-):
-    df = data_loader.taiwan_stock_daily(
-        stock_id=stock_id,
-        start_date=start_date,
-        end_date=end_date,
-    )
-
-    if df.empty or len(df) < WINDOW + 1:
-        return None
-
-    df = (
-        df.sort_values("date")
-        .drop_duplicates(
-            subset=["date"],
-            keep="last",
+def run_spot_check(client: FinMindClient, stock_ids: list[str], signal: date, names: dict) -> None:
+    print(f"\n抽查 {signal.isoformat()}（不發送 LINE）", flush=True)
+    for stock_id in stock_ids:
+        name = names.get(stock_id, "未知名稱")
+        print(f"\n======== {stock_id} {name} ========", flush=True)
+        start, end = price_window(signal)
+        frame = safe_fetch(
+            client,
+            "taiwan_stock_daily",
+            stock_id=stock_id,
+            start_date=start,
+            end_date=end,
         )
-        .reset_index(drop=True)
-    )
-
-    required_columns = [
-        "date",
-        "close",
-        "max",
-        "min",
-    ]
-
-    missing_columns = [
-        column
-        for column in required_columns
-        if column not in df.columns
-    ]
-
-    if missing_columns:
-        raise RuntimeError(
-            f"缺少必要欄位：{missing_columns}"
-        )
-
-    for column in ["close", "max", "min"]:
-        df[column] = pd.to_numeric(
-            df[column],
-            errors="coerce",
-        )
-
-    df = (
-        df.dropna(
-            subset=["close", "max", "min"]
-        )
-        .reset_index(drop=True)
-    )
-
-    # FinMind 無公告價格的日線可能是 0，不能當作有效收盤或高低價。
-    df = df.loc[
-        (df["close"] > 0) & (df["max"] > 0) & (df["min"] > 0)
-    ].reset_index(drop=True)
-
-    if len(df) < WINDOW + 1:
-        return None
-
-    # ================================================
-    # 只計算 GM Day0 所需的 12 日 HC（含當日）
-    # ================================================
-
-    df["high_12"] = (
-        df["max"]
-        .rolling(WINDOW)
-        .max()
-    )
-
-    df["low_12"] = (
-        df["min"]
-        .rolling(WINDOW)
-        .min()
-    )
-
-    # 高控
-    df["HC"] = (
-        df["high_12"] * 2
-        + df["low_12"]
-    ) / 3
-
-    today = df.iloc[-1]
-    yesterday = df.iloc[-2]
-
-    if str(today["date"])[:10] != signal_date:
-        return None
-
-    # ================================================
-    # 今日收盤突破今日 HC，且前一交易日尚未站上其 HC
-    # ================================================
-    if not (
-        pd.notna(today["HC"])
-        and pd.notna(yesterday["HC"])
-        and today["close"] > today["HC"]
-        and yesterday["close"] <= yesterday["HC"]
-    ):
-        return None
-
-    # ================================================
-    # 產生通知內容
-    # ================================================
-
-    close_price = float(today["close"])
-    hc_value = float(today["HC"])
-
-    breakout_ratio = (
-        (close_price - hc_value)
-        / hc_value
-        * 100
-    )
-
-    stock_name = get_stock_name(
-        stock_list,
-        stock_id,
-    )
-
-    message = (
-        f"📈【{stock_id} {stock_name}】\n"
-        f"🔥 今日突破高控！\n"
-        f"收盤價: {close_price:.2f}\n"
-        f"高控(HC): {hc_value:.2f}\n"
-        f"突破幅度: {breakout_ratio:.2f}%\n"
-        f"日期: {signal_date}"
-    )
-
-    return message
-
-
-# =====================================================
-# ⑪ 主程式
-# =====================================================
-
-def main():
-    show_environment_status()
-
-    requested_date = os.environ.get("SCAN_TRADE_DATE", "").strip()
-    if os.environ.get("GITHUB_EVENT_NAME") == "push" and not requested_date:
-        print("ℹ️ Workflow 設定更新，不執行股票掃描")
-        return
-
-    expected_trade_date = None
-    if requested_date:
-        expected_trade_date = datetime.strptime(requested_date, "%Y-%m-%d").date()
-        age = (get_taiwan_today() - expected_trade_date).days
-        if not 0 <= age <= 1:
-            raise RuntimeError("掃描請求日期已過期或在未來，停止以免誤送訊號")
-    elif os.environ.get("GITHUB_EVENT_NAME") == "schedule":
-        now_taiwan = datetime.now(timezone(timedelta(hours=8)))
-        expected_trade_date = scheduled_trade_date(now_taiwan, args.offset)
-
-    print("\n🔐 登入 FinMind API...")
-    validate_finmind_token()
-
-    data_loader = QuotaAwareDataLoader()
-
-    data_loader.login_by_token(
-        api_token=API_TOKEN
-    )
-
-    latest_trade_date = get_latest_trade_date(
-        data_loader, expected_trade_date
-    )
-
-    # 定時任務只通報該台灣交易日的突破；休市時不重送前次訊號。
-    if expected_trade_date is not None and latest_trade_date != expected_trade_date:
-        print(
-            f"ℹ️ 預定交易日 {expected_trade_date} 無新台股資料"
-            f"（最近交易日：{latest_trade_date}），不發通知"
-        )
-        return
-
-    start_date = (
-        latest_trade_date
-        - timedelta(days=LOOKBACK_DAYS)
-    ).isoformat()
-
-    # 使用交易日的下一天作為 API 結束日期
-    api_end_date = (
-        latest_trade_date
-        + timedelta(days=1)
-    ).isoformat()
-
-    print(
-        "\n📅 偵測日期區間："
-        f"{start_date} ~ "
-        f"{latest_trade_date.isoformat()}，"
-        f"Offset: {args.offset} "
-        f"Limit: {args.limit}"
-    )
-
-    # ================================================
-    # 取得並整理股票清單
-    # ================================================
-
-    stock_list = data_loader.taiwan_stock_info()
-
-    if stock_list.empty:
-        raise RuntimeError(
-            "FinMind 沒有回傳股票清單"
-        )
-
-    stock_list = stock_list.copy()
-
-    stock_list["stock_id"] = (
-        stock_list["stock_id"]
-        .astype(str)
-        .str.strip()
-    )
-
-    # FinMind 清單也包含類股指數與 ETF；只掃描四碼個股代號。
-    stock_list = stock_list.loc[
-        stock_list["stock_id"].str.fullmatch(r"[1-9][0-9]{3}")
-    ].copy()
-
-    stock_list["stock_name"] = (
-        stock_list["stock_name"]
-        .astype(str)
-        .str.strip()
-    )
-
-    # 移除同一股票代號的重複資料
-    stock_list = (
-        stock_list.sort_values("stock_id")
-        .drop_duplicates(
-            subset=["stock_id"],
-            keep="first",
-        )
-        .reset_index(drop=True)
-    )
-
-    all_stocks = stock_list[
-        "stock_id"
-    ].tolist()
-
-    print(f"📋 股票清單共 {len(all_stocks)} 檔")
-    if not all_stocks:
-        raise RuntimeError("股票清單為空，停止掃描")
-
-    selected_stocks = all_stocks[
-        args.offset:
-        args.offset + args.limit
-    ]
-
-    print(
-        f"📊 本批共掃描 "
-        f"{len(selected_stocks)} 檔股票"
-    )
-
-    if not selected_stocks:
-        print("ℹ️ 本批 offset 已超過股票清單，無須掃描或發送無訊號通知")
-        return
-
-    # 最後一批必須涵蓋整份清單；新增股票不能悄悄漏掃。
-    if os.environ.get("FINAL_BATCH") == "1" and args.offset + args.limit < len(all_stocks):
-        raise RuntimeError(
-            f"最後一批只涵蓋至 {args.offset + args.limit}，"
-            f"股票清單有 {len(all_stocks)} 檔，請增加批次"
-        )
-
-    result = []
-    rate_limit_error = None
-
-    # ================================================
-    # 逐檔掃描
-    # ================================================
-
-    for index, stock_id in enumerate(
-        selected_stocks,
-        start=1,
-    ):
-        try:
-            print(
-                f"[{index}/{len(selected_stocks)}] "
-                f"掃描 {stock_id}"
-            )
-
-            message = scan_stock(
-                data_loader=data_loader,
-                stock_list=stock_list,
-                stock_id=stock_id,
-                start_date=start_date,
-                end_date=api_end_date,
-                signal_date=latest_trade_date.isoformat(),
-            )
-
-            if message:
-                result.append(message)
-
-                print(
-                    f"✅ {stock_id} "
-                    "找到全新突破訊號！"
-                )
-
-        except Exception as error:
-            print(
-                f"⚠️ {stock_id} 發生錯誤："
-                f"{type(error).__name__}: "
-                f"{error}"
-            )
-
-            if "Requests reach the upper limit" in str(error):
-                rate_limit_error = error
-                print("❌ FinMind 額度已滿，本批停止；未掃描的股票不可視為無訊號")
-                break
-
+        snapshot = None if frame is None else price_snapshot(frame, signal)
+        if snapshot is None:
+            print("無法計算高控或 20 日均量（當日無收盤，或有效日線不足）", flush=True)
             continue
-
-    # ================================================
-    # 發送結果
-    # ================================================
-
-    if result:
-        # 再次去除完全重複的通知
-        result = list(dict.fromkeys(result))
-
-        message_batches = split_line_messages(
-            result
+        balance = fetch_balance(client, stock_id, signal)
+        capital = capital_position(balance, signal, snapshot["volume_today_shares"])
+        gate = judge_gate(
+            avg_lots=snapshot["avg20_lots"],
+            volume_ratio=snapshot["volume_ratio"],
+            capital_twd=capital["capital_twd"],
+            turnover_pct=capital["turnover_pct"],
         )
-
+        print(f"收盤 {snapshot['close']:.2f}", flush=True)
+        print(f"高控 HC {snapshot['hc']:.2f}", flush=True)
+        print(f"突破幅度 {snapshot['breakout_pct']:.2f}%", flush=True)
+        print(f"首日突破 {'是' if snapshot['is_breakout'] else '否'}", flush=True)
+        avg_lots = snapshot["avg20_lots"]
+        today_lots = snapshot["volume_today_lots"]
+        ratio = snapshot["volume_ratio"]
         print(
-            f"\n📨 共找到 "
-            f"{len(result)} 檔突破股票"
+            "20日均量 "
+            + ("—" if avg_lots is None else f"{avg_lots:.2f} 張")
+            + "｜今日 "
+            + ("—" if today_lots is None else f"{today_lots:.2f} 張")
+            + "｜量比 "
+            + ("—" if ratio is None else f"{ratio:.4f}"),
+            flush=True,
         )
-
+        capital_yi = capital["capital_yi"]
         print(
-            f"📨 將分成 "
-            f"{len(message_batches)} 則訊息"
+            "股本 "
+            + ("—" if capital_yi is None else f"{capital_yi:.2f} 億")
+            + f"（{capital['capital_source'] or '無'} {capital['capital_date'] or ''}）"
+            + "｜週轉率 "
+            + ("—" if capital["turnover_pct"] is None else f"{capital['turnover_pct']:.4f}%"),
+            flush=True,
         )
+        print(f"閘門 {gate.status} {' '.join(gate.reasons)}", flush=True)
+        frames = fetch_fundamentals(client, stock_id, signal, balance)
+        raw = fundamentals_from_frames(frames, signal)
+        row = make_scored_row(
+            {
+                "code": stock_id,
+                "name": name,
+                "close": snapshot["close"],
+                "hc": snapshot["hc"],
+                "breakout_pct": snapshot["breakout_pct"],
+                "volume_ratio": ratio if ratio is not None else 0.0,
+                "avg20_lots": avg_lots if avg_lots is not None else 0.0,
+                "volume_today_lots": today_lots if today_lots is not None else 0.0,
+                "capital_yi": capital_yi if capital_yi is not None else 0.0,
+                "capital_source": capital["capital_source"],
+                "capital_date": capital["capital_date"],
+                "shares_outstanding": capital["shares_outstanding"],
+                "turnover_pct": capital["turnover_pct"] if capital["turnover_pct"] is not None else 0.0,
+            },
+            raw,
+        )
+        print(format_breakdown(row), flush=True)
+        if gate.status != "pass" or not snapshot["is_breakout"]:
+            print("（未同時通過首日突破與量化閘門，不會進入前 10）", flush=True)
 
-        for batch_index, message in enumerate(
-            message_batches,
-            start=1,
-        ):
-            print(
-                f"\n📨 發送第 "
-                f"{batch_index}/"
-                f"{len(message_batches)} 則"
+
+def counts_dict(breakouts, skipped, failed, passed, shown, scan_errors) -> dict:
+    return {
+        "breakouts": breakouts,
+        "skipped_missing": skipped,
+        "failed_gate": failed,
+        "gate_pass": passed,
+        "shown": shown,
+        "scan_errors": scan_errors,
+    }
+
+
+def run_screen(client: FinMindClient, signal: date, *, dry_run: bool, official: bool) -> None:
+    if not session_exists(client, signal):
+        print(f"ℹ️ {signal.isoformat()} 不是台股交易日，不發送 LINE", flush=True)
+        payload = build_payload(
+            signal,
+            counts_dict(0, 0, 0, 0, 0, 0),
+            [],
+            dry_run=dry_run,
+            official=official,
+            reason="not_trading_day",
+        )
+        publish(signal, payload, [], official=official, top=[])
+        return
+
+    stock_ids, names = load_universe(client)
+    print(f"📋 四碼股票 {len(stock_ids)} 檔，交易日 {signal.isoformat()}", flush=True)
+    if not stock_ids:
+        raise RuntimeError("股票清單為空，停止掃描")
+    breakouts, errors = scan_breakouts(client, stock_ids, names, signal)
+    passed, skipped, failed = evaluate_breakouts(client, breakouts, signal)
+    incomplete = len(errors) > max(30, len(stock_ids) // 5)
+    top = [] if incomplete else screen.select_top(passed)
+    counts = counts_dict(len(breakouts), skipped, failed, len(passed), len(top), len(errors))
+    reason = "incomplete" if incomplete else ("ok" if top else "no_pass")
+    print(
+        f"突破 {counts['breakouts']} 檔 → 資料不足 {skipped} 檔 → "
+        f"閘門未過 {failed} 檔 → 通過 {len(passed)} 檔 → 列出 {len(top)} 檔"
+        f"（日線錯誤 {len(errors)}）",
+        flush=True,
+    )
+    payload = build_payload(
+        signal,
+        counts,
+        top,
+        dry_run=dry_run or incomplete,
+        official=official and not incomplete,
+        reason=reason,
+    )
+    messages = [] if incomplete else build_messages(signal, counts, top)
+    publish(signal, payload, messages, official=official and not incomplete, top=top)
+    if incomplete:
+        raise RuntimeError(
+            f"日線失敗 {len(errors)} 檔，結果不完整，不發送 LINE"
+        )
+    if dry_run or not official:
+        print("\n不發送 LINE（dry-run 或不是正式排程）", flush=True)
+        return
+    send_line(messages)
+
+
+def resolve_signal(client, args, now: datetime, event: str, dry_run: bool) -> date | None:
+    requested = (args.date or os.environ.get("SCAN_TRADE_DATE", "")).strip()
+    if event == "schedule" and not requested:
+        scheduled = scheduled_trade_date(now)
+        if scheduled is None:
+            print(f"{now.isoformat()} 不在台灣交易日 23:00 掃描窗口，不掃描、不發送", flush=True)
+            return None
+        requested_date = scheduled
+    elif requested:
+        requested_date = datetime.strptime(requested, "%Y-%m-%d").date()
+    else:
+        requested_date = find_latest_session(client, now.date())
+    if not dry_run and event in {"schedule", "workflow_dispatch"}:
+        age = (now.date() - requested_date).days
+        limit = 4 if event == "workflow_dispatch" else 1
+        if age < 0 or age > limit:
+            raise RuntimeError(
+                "交易日太舊或在未來，停止以免誤送舊訊號。重算請設 DRY_RUN=1"
             )
+    return requested_date
 
-            success = send_line_message(
-                LINE_USER_ID,
-                message,
-            )
 
-            if not success:
-                raise RuntimeError(
-                    "LINE 訊息發送失敗"
-                )
-
-    elif not rate_limit_error:
-        print("📭 本批無今日突破股票，不發 LINE")
-
-    if rate_limit_error:
-        raise RuntimeError("FinMind 額度不足，本批掃描不完整") from rate_limit_error
-
-    print("\n✅ 本批掃描完成")
+def main() -> None:
+    args = parse_cli()
+    event = os.environ.get("GITHUB_EVENT_NAME", "")
+    dry_run = bool(args.dry_run or env_flag("DRY_RUN") or args.spot_check)
+    official = event in {"schedule", "workflow_dispatch"} and not dry_run
+    if event == "push":
+        print("push 不掃描。每晚只由 23:00（台北）排程發送一則 LINE。", flush=True)
+        return
+    if not dry_run and not official and event == "":
+        # 本機直接執行且沒有 DRY_RUN，仍視為要發送，但不當成 GitHub 正式產物。
+        pass
+    now = taipei_now()
+    client = open_client(official=official)
+    if args.spot_check:
+        signal = resolve_signal(client, args, now, event, dry_run=True)
+        if signal is None:
+            return
+        _, names = load_universe(client)
+        run_spot_check(client, args.spot_check, signal, names)
+        return
+    signal = resolve_signal(client, args, now, event, dry_run=dry_run)
+    if signal is None:
+        return
+    # 本機直接執行不發送，避免誤推 LINE。正式發送只走 GitHub 排程或 workflow_dispatch。
+    run_screen(client, signal, dry_run=dry_run or event == "", official=official)
 
 
 if __name__ == "__main__":
-    main()
-
+    try:
+        main()
+    except (QuotaExceeded, MarketDataError, RuntimeError) as error:
+        print(f"❌ {error}", flush=True)
+        sys.exit(1)
