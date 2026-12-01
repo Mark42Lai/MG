@@ -1,20 +1,28 @@
-# 分批掃描不送 LINE。只有 23:00（台北）收尾會送一則。
+# 分批掃描不送 LINE。只有走到 23:00（台北）的收尾會送一則。
 # 進度放在 Actions cache（.scan-state），不提交到公開倉庫。
+# GitHub schedule 會漏班。任一班被叫醒就負責走到 23:00。
+# 每天約 20:00 的 scan_request.json push 也會把剩下的班走完，但 23:00 以前不送 LINE。
 name: 台灣高控前十篩選
 on:
   schedule:
-    # 14:30–22:30 Asia/Taipei，每小時一班。收盤價若還沒進 FinMind，該班只做探測。
+    # 先前每小時 :15 有實際跑起來（仍常漏）。:30 與 15:00 是原本的分批和收尾。
+    # 漏掉的整點由先醒來的那一班補走，不必每一班都準時。
+    - cron: '15 * * * 1-5'
     - cron: '30 6-14 * * 1-5'
-    # 23:00 Asia/Taipei：補掃一點、排名、送 LINE、上傳 top10 JSON。
     - cron: '0 15 * * 1-5'
+  push:
+    branches: [main]
+    paths:
+      - 'scan_request.json'
   workflow_dispatch:
     inputs:
       mode:
-        description: 'batch 只掃一班；finalize 收尾並可送 LINE'
+        description: 'session 走到 23:00 才收尾；batch 只掃一班；finalize 立刻收尾並可送 LINE'
         required: true
         default: finalize
         type: choice
         options:
+          - session
           - batch
           - finalize
       trade_date:
@@ -36,7 +44,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,7 +69,8 @@ jobs:
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
           SCAN_TRADE_DATE: ${{ github.event_name == 'workflow_dispatch' && inputs.trade_date || '' }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && '1' || '0' }}
-          SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (github.event.schedule == '0 15 * * 1-5' && 'finalize' || 'batch') }}
+          SCAN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'session' }}
+          SCAN_REQUEST_FILE: ${{ github.event_name == 'push' && 'scan_request.json' || '' }}
           SCAN_STATE_DIR: .scan-state
           TOP10_JSON_PATH: ${{ runner.temp }}/top10.json
         run: python -u gsr_scanner.py
@@ -71,6 +80,18 @@ jobs:
         with:
           path: .scan-state
           key: hc-state-${{ github.run_id }}
+      - name: Hand off the evening session
+        if: steps.screen.outputs.hand_off == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRADE_DATE: ${{ steps.screen.outputs.hand_off_date }}
+          DRY_RUN_INPUT: ${{ steps.screen.outputs.dry_run }}
+        run: |
+          test -n "$TRADE_DATE"
+          gh workflow run tw_breakout_schedule.yml --ref "${GITHUB_REF_NAME}" \
+            -f mode=session \
+            -f "trade_date=${TRADE_DATE}" \
+            -f "dry_run=${DRY_RUN_INPUT}"
       - name: Upload top 10 JSON
         if: success() && steps.screen.outputs.json_path != ''
         uses: actions/upload-artifact@v4
