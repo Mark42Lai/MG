@@ -7,6 +7,8 @@
   API_TOKEN, LINE_TOKEN, LINE_USER_ID  來自 GitHub Actions secrets
   DRY_RUN=1                            只印訊息，不發送 LINE
   SCAN_TRADE_DATE=YYYY-MM-DD           指定交易日
+  SCAN_MODE=session|batch|finalize     session 會走到 23:00 才收尾
+  SCAN_REQUEST_FILE                    push 時讀 scan_request.json 的交易日
   TOP10_JSON_PATH                      結果 JSON 寫入這個路徑（不要提交到 git）
 """
 
@@ -164,15 +166,154 @@ def scheduled_trade_date(now: datetime) -> date | None:
     return trade
 
 
+# 兩班完整掃描至少隔 60 分鐘，避免和免費會員每小時 600 次重疊。
+# 收尾最多再等 30 分鐘，沿用「22:30 用 450、23:00 再用 100」的間隔。
+BATCH_GAP = timedelta(minutes=60)
+FINALIZE_GAP = timedelta(minutes=30)
+# 留在 6 小時上限內，把還沒走到的班交給下一輪，而不是被 Actions 直接殺掉。
+JOB_BUDGET = timedelta(minutes=300)
+
+
+def as_taipei(now: datetime) -> datetime:
+    if now.tzinfo is None:
+        return now.replace(tzinfo=TAIPEI)
+    return now.astimezone(TAIPEI)
+
+
+def taipei_at(day: date, hour: int, minute: int = 0) -> datetime:
+    return datetime(day.year, day.month, day.day, hour, minute, tzinfo=TAIPEI)
+
+
+def parse_batch_time(batch: dict) -> datetime | None:
+    text = str(batch.get("at") or "").strip()
+    if not text:
+        return None
+    try:
+        return as_taipei(datetime.fromisoformat(text))
+    except ValueError:
+        return None
+
+
+def latest_attempt(progress: dict) -> datetime | None:
+    latest = None
+    for batch in progress.get("batches") or []:
+        if not isinstance(batch, dict):
+            continue
+        parsed = parse_batch_time(batch)
+        if parsed is not None and (latest is None or parsed > latest):
+            latest = parsed
+    return latest
+
+
+def latest_scored_batch(progress: dict) -> datetime | None:
+    latest = None
+    for batch in progress.get("batches") or []:
+        if not isinstance(batch, dict) or batch.get("status") == "waiting_for_close":
+            continue
+        parsed = parse_batch_time(batch)
+        if parsed is not None and (latest is None or parsed > latest):
+            latest = parsed
+    return latest
+
+
+def has_scored_batch(progress: dict) -> bool:
+    return latest_scored_batch(progress) is not None
+
+
+def unscanned_finalize_action(market_is_open: bool) -> str:
+    """沒有真正掃過的日子：交易日停止，休市只出版本。兩種都不送 LINE。"""
+    if market_is_open:
+        return "stop"
+    return "holiday"
+
+
+def resolve_session_date(now: datetime, requested: str) -> date | None:
+    now = as_taipei(now)
+    if requested:
+        try:
+            signal = datetime.strptime(requested, "%Y-%m-%d").date()
+        except ValueError:
+            print(f"交易日 {requested} 格式不對，不掃描、不發送 LINE", flush=True)
+            return None
+    elif (now.hour, now.minute) >= (14, 30):
+        signal = now.date()
+    elif now.hour < 12:
+        signal = now.date() - timedelta(days=1)
+    else:
+        print(f"{now.isoformat()} 還不到 14:30，這班不掃描、不發送 LINE", flush=True)
+        return None
+    if signal.weekday() >= 5:
+        print(f"{signal.isoformat()} 是週末，不掃描、不發送 LINE", flush=True)
+        return None
+    age = (now.date() - signal).days
+    if age < 0 or age > 1:
+        print(f"{signal.isoformat()} 太舊或在未來，不掃描、不發送 LINE", flush=True)
+        return None
+    return signal
+
+
+def read_request_trade_date(path: str) -> str:
+    file = Path(path)
+    if not file.is_file():
+        print(f"找不到 {path}，不掃描、不發送 LINE", flush=True)
+        return ""
+    try:
+        payload = json.loads(file.read_text(encoding="utf-8"))
+        trade_date = str(payload["trade_date"]).strip()
+        datetime.strptime(trade_date, "%Y-%m-%d")
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        print(f"{path} 沒有有效交易日，不掃描、不發送 LINE", flush=True)
+        return ""
+    return trade_date
+
+
+def _wait_action(now: datetime, until: datetime, started_at: datetime) -> dict:
+    if until > started_at + JOB_BUDGET:
+        return {"action": "handoff", "reason": "job_time", "until": until}
+    return {"action": "sleep", "reason": "wait", "until": until}
+
+
+def plan_session(now: datetime, progress: dict, signal: date, *, started_at: datetime) -> dict:
+    """下一動。分批與等待都不送 LINE；只有 23:00 之後的收尾才可能送。"""
+    now = as_taipei(now)
+    started_at = as_taipei(started_at)
+    if signal.weekday() >= 5:
+        return {"action": "stop", "reason": "weekend"}
+    if progress.get("line_sent_at"):
+        return {"action": "stop", "reason": "already_sent"}
+
+    finalize_at = taipei_at(signal, 23, 0)
+    late_end = taipei_at(signal + timedelta(days=1), 12, 0)
+    window_start = taipei_at(signal, 14, 30)
+    if finalize_at <= now < late_end:
+        scored = latest_scored_batch(progress)
+        if scored is not None and now < scored + FINALIZE_GAP:
+            return _wait_action(now, scored + FINALIZE_GAP, started_at)
+        return {"action": "finalize", "reason": "close"}
+    if now < window_start:
+        return {"action": "stop", "reason": "too_early"}
+    if now >= late_end:
+        return {"action": "stop", "reason": "window_closed"}
+    if now >= started_at + JOB_BUDGET:
+        return {"action": "handoff", "reason": "job_time"}
+    last = latest_attempt(progress)
+    allowed = now if last is None else last + BATCH_GAP
+    if allowed >= finalize_at:
+        return _wait_action(now, finalize_at, started_at)
+    if now < allowed:
+        return _wait_action(now, allowed, started_at)
+    return {"action": "batch", "reason": "due"}
+
+
 def parse_cli():
     parser = argparse.ArgumentParser(description="高控突破前 10 基本面篩選")
     parser.add_argument("--dry-run", action="store_true", help="只印出訊息，不發送 LINE")
     parser.add_argument("--date", default="", help="交易日 YYYY-MM-DD")
     parser.add_argument(
         "--mode",
-        choices=("batch", "finalize"),
+        choices=("batch", "finalize", "session"),
         default="",
-        help="batch 只掃一班；finalize 收尾、排名、送 LINE",
+        help="batch 只掃一班；finalize 收尾、排名、送 LINE；session 走到 23:00 才收尾",
     )
     parser.add_argument(
         "--spot-check",
@@ -863,7 +1004,98 @@ def run_finalize(client: FinMindClient, signal: date, now: datetime, *, dry_run:
     if dry_run or not official:
         print("\n不發送 LINE（dry-run 或不是正式收尾）", flush=True)
         return
+    if progress.get("line_sent_at"):
+        print("\nLINE 已送過，不再發送", flush=True)
+        return
     send_line(messages)
+    progress["line_sent_at"] = taipei_now().isoformat()
+    scan_state.save_state(root, progress, fundamentals)
+
+
+def recycle_client(client: FinMindClient, limit: int) -> None:
+    """換一班新預算，並清掉日線快取，避免收盤前的探測被後面的班重複使用。"""
+    client.cache.clear()
+    client.budget = RequestBudget(limit)
+    client.waited = 0
+
+
+def run_session(event: str, dry_run: bool, requested: str, *, sleep=time.sleep, now_fn=taipei_now) -> None:
+    started = as_taipei(now_fn())
+    signal = resolve_session_date(started, requested)
+    if signal is None:
+        return
+    print(
+        f"晚間場次 {signal.isoformat()}：14:30–22:30 只分批，23:00 才可能送 LINE",
+        flush=True,
+    )
+    on_github = event in {"schedule", "workflow_dispatch", "push"}
+    client: FinMindClient | None = None
+
+    def client_for(limit: int) -> FinMindClient:
+        nonlocal client
+        if client is None:
+            client = open_client(
+                official=on_github,
+                budget=RequestBudget(limit),
+                quota_wait_budget=cfg.BATCH_QUOTA_WAIT_BUDGET_SECONDS,
+            )
+        else:
+            recycle_client(client, limit)
+        return client
+
+    while True:
+        now = as_taipei(now_fn())
+        progress = scan_state.load_progress(state_root(), signal)
+        decision = plan_session(now, progress, signal, started_at=started)
+        action = decision["action"]
+        until = decision.get("until")
+        until_text = until.isoformat() if isinstance(until, datetime) else ""
+        print(
+            f"{now.isoformat()} 決策 {action} {decision.get('reason', '')} {until_text}".rstrip(),
+            flush=True,
+        )
+        if action == "stop":
+            return
+        if action == "handoff":
+            set_github_output("hand_off", "true")
+            set_github_output("hand_off_date", signal.isoformat())
+            set_github_output("dry_run", "true" if dry_run else "false")
+            print("這一班剩下的時間不夠走到下一班，交給下一班接續。這班不發送 LINE。", flush=True)
+            return
+        if action == "sleep":
+            if not isinstance(until, datetime):
+                raise RuntimeError("等待沒有目標時間")
+            seconds = max(1, int((until - now).total_seconds()))
+            print(f"等到 {until.isoformat()}（{seconds} 秒）。等待期間不發送 LINE。", flush=True)
+            sleep(seconds)
+            continue
+        if action == "batch":
+            print(f"分批掃描 {signal.isoformat()}，這一班不發送 LINE", flush=True)
+            run_batch(client_for(cfg.BATCH_REQUEST_BUDGET), signal, now)
+            continue
+        if action != "finalize":
+            raise RuntimeError(f"未知場次決策 {action}")
+        if progress.get("line_sent_at"):
+            print("LINE 已送過，不再發送", flush=True)
+            return
+        if not has_scored_batch(progress):
+            market_open = session_exists(
+                client_for(cfg.FINALIZER_RETRY_BUDGET), signal
+            )
+            if unscanned_finalize_action(market_open) == "stop":
+                print(
+                    f"{signal.isoformat()} 沒有掃描進度。不編前 10，也不補送 LINE。",
+                    flush=True,
+                )
+                return
+        run_finalize(
+            client_for(cfg.FINALIZER_RETRY_BUDGET),
+            signal,
+            now,
+            dry_run=dry_run or event == "",
+            official=not dry_run and event != "",
+        )
+        return
 
 
 def trade_date_for_mode(now: datetime, mode: str, requested: str) -> date | None:
@@ -907,9 +1139,6 @@ def resolve_signal(client, args, now: datetime, event: str, dry_run: bool) -> da
 def main() -> None:
     args = parse_cli()
     event = os.environ.get("GITHUB_EVENT_NAME", "")
-    if event == "push":
-        print("push 不掃描。只有 23:00 收尾會送出 LINE。", flush=True)
-        return
     dry_run = bool(args.dry_run or env_flag("DRY_RUN") or args.spot_check)
     now = taipei_now()
     if args.spot_check:
@@ -921,9 +1150,20 @@ def main() -> None:
         run_spot_check(client, args.spot_check, signal, names)
         return
     mode = (args.mode or os.environ.get("SCAN_MODE", "")).strip().lower() or "finalize"
-    if mode not in {"batch", "finalize"}:
-        raise RuntimeError("SCAN_MODE 只能是 batch 或 finalize")
+    # push 只能走進晚間場次。場次在 23:00 以前不會收尾，因此不會提早送 LINE。
+    if event == "push":
+        mode = "session"
+    if mode not in {"batch", "finalize", "session"}:
+        raise RuntimeError("SCAN_MODE 只能是 batch、finalize 或 session")
     requested = (args.date or os.environ.get("SCAN_TRADE_DATE", "")).strip()
+    if mode == "session":
+        if not requested and event == "push":
+            request_file = os.environ.get("SCAN_REQUEST_FILE", "scan_request.json")
+            requested = read_request_trade_date(request_file)
+            if not requested:
+                return
+        run_session(event, dry_run, requested)
+        return
     signal = trade_date_for_mode(now, mode, requested)
     if signal is None:
         return
