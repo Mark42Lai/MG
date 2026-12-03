@@ -1,15 +1,17 @@
-# 分批掃描不送 LINE。只有走到 23:00（台北）的收尾會送一則。
+# 分批掃描不送 LINE。掃完（未掃描不超過 10%）才送一則。
+# 未掃完就每小時再掃，最晚到次日 02:00（台北）；那時仍未完成就不送、不記 line_sent_at。
 # 進度放在 Actions cache（.scan-state），不提交到公開倉庫。
-# GitHub schedule 會漏班。任一班被叫醒就負責走到 23:00。
-# 每天約 20:00 的 scan_request.json push 也會把剩下的班走完，但 23:00 以前不送 LINE。
+# 日線 17:30 更新，18:30 開掃。GitHub schedule 會漏班，先醒來的那一班會把後面補走。
+# 每天約 20:00 的 scan_request.json push 也會接上還沒掃完的進度。
 name: 台灣高控前十篩選
 on:
   schedule:
-    # 先前每小時 :15 有實際跑起來（仍常漏）。:30 與 15:00 是原本的分批和收尾。
-    # 漏掉的整點由先醒來的那一班補走，不必每一班都準時。
-    - cron: '15 * * * 1-5'
-    - cron: '30 6-14 * * 1-5'
-    - cron: '0 15 * * 1-5'
+    # 18:30–01:30 台北。10:30 UTC 是 18:30，一小時後於日線 17:30 的更新。
+    - cron: '30 10-17 * * 1-5'
+    # :15 是漏掉 :30 時的備援（19:15–01:15 台北）。
+    - cron: '15 11-17 * * 1-5'
+    # 02:00 台北：掃完才收尾送 LINE；沒掃完就停止。
+    - cron: '0 18 * * 1-5'
   push:
     branches: [main]
     paths:
@@ -17,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'session 走到 23:00 才收尾；batch 只掃一班；finalize 立刻收尾並可送 LINE'
+        description: 'session 掃到完成，最晚次日 02:00；batch 只掃一班；finalize 立刻收尾，掃完才可送 LINE'
         required: true
         default: finalize
         type: choice

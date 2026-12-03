@@ -7,7 +7,7 @@
   API_TOKEN, LINE_TOKEN, LINE_USER_ID  來自 GitHub Actions secrets
   DRY_RUN=1                            只印訊息，不發送 LINE
   SCAN_TRADE_DATE=YYYY-MM-DD           指定交易日
-  SCAN_MODE=session|batch|finalize     session 會走到 23:00 才收尾
+  SCAN_MODE=session|batch|finalize     session 從 18:30 掃到完成，最晚次日 02:00
   SCAN_REQUEST_FILE                    push 時讀 scan_request.json 的交易日
   TOP10_JSON_PATH                      結果 JSON 寫入這個路徑（不要提交到 git）
 """
@@ -167,11 +167,14 @@ def scheduled_trade_date(now: datetime) -> date | None:
 
 
 # 兩班完整掃描至少隔 60 分鐘，避免和免費會員每小時 600 次重疊。
-# 收尾最多再等 30 分鐘，沿用「22:30 用 450、23:00 再用 100」的間隔。
+# 收尾若緊接在完整的一班之後，再等 30 分鐘，讓 450+100 仍低於 600。
 BATCH_GAP = timedelta(minutes=60)
 FINALIZE_GAP = timedelta(minutes=30)
 # 留在 6 小時上限內，把還沒走到的班交給下一輪，而不是被 Actions 直接殺掉。
 JOB_BUDGET = timedelta(minutes=300)
+# 日線 17:30 更新，一小時後開掃。未掃完不在 23:00 收尾，最晚收到次日 02:00。
+SCAN_START = (18, 30)
+SCAN_CAP = (2, 0)
 
 
 def as_taipei(now: datetime) -> datetime:
@@ -227,6 +230,18 @@ def unscanned_finalize_action(market_is_open: bool) -> str:
     return "holiday"
 
 
+def scan_is_complete(progress: dict) -> bool:
+    """未掃描不超過全體 10% 才算可以排名。還沒有股票清單時不算完成。"""
+    if not (progress.get("universe") or []):
+        return False
+    return bool(scan_state.summarize(progress)["ranked"])
+
+
+def should_send_line(*, ranked: bool, dry_run: bool, official: bool, already_sent: bool) -> bool:
+    """未完成的掃描不送 LINE，也不會走到寫入 line_sent_at 的那一步。"""
+    return bool(ranked and official and not dry_run and not already_sent)
+
+
 def resolve_session_date(now: datetime, requested: str) -> date | None:
     now = as_taipei(now)
     if requested:
@@ -235,12 +250,12 @@ def resolve_session_date(now: datetime, requested: str) -> date | None:
         except ValueError:
             print(f"交易日 {requested} 格式不對，不掃描、不發送 LINE", flush=True)
             return None
-    elif (now.hour, now.minute) >= (14, 30):
+    elif (now.hour, now.minute) >= SCAN_START:
         signal = now.date()
     elif now.hour < 12:
         signal = now.date() - timedelta(days=1)
     else:
-        print(f"{now.isoformat()} 還不到 14:30，這班不掃描、不發送 LINE", flush=True)
+        print(f"{now.isoformat()} 還不到 18:30，這班不掃描、不發送 LINE", flush=True)
         return None
     if signal.weekday() >= 5:
         print(f"{signal.isoformat()} 是週末，不掃描、不發送 LINE", flush=True)
@@ -274,7 +289,7 @@ def _wait_action(now: datetime, until: datetime, started_at: datetime) -> dict:
 
 
 def plan_session(now: datetime, progress: dict, signal: date, *, started_at: datetime) -> dict:
-    """下一動。分批與等待都不送 LINE；只有 23:00 之後的收尾才可能送。"""
+    """下一動。未掃完就每小時再掃一班；完成後才收尾。未完成不送 LINE。"""
     now = as_taipei(now)
     started_at = as_taipei(started_at)
     if signal.weekday() >= 5:
@@ -282,24 +297,34 @@ def plan_session(now: datetime, progress: dict, signal: date, *, started_at: dat
     if progress.get("line_sent_at"):
         return {"action": "stop", "reason": "already_sent"}
 
-    finalize_at = taipei_at(signal, 23, 0)
+    window_start = taipei_at(signal, *SCAN_START)
+    cap_at = taipei_at(signal + timedelta(days=1), *SCAN_CAP)
     late_end = taipei_at(signal + timedelta(days=1), 12, 0)
-    window_start = taipei_at(signal, 14, 30)
-    if finalize_at <= now < late_end:
-        scored = latest_scored_batch(progress)
-        if scored is not None and now < scored + FINALIZE_GAP:
-            return _wait_action(now, scored + FINALIZE_GAP, started_at)
-        return {"action": "finalize", "reason": "close"}
     if now < window_start:
         return {"action": "stop", "reason": "too_early"}
     if now >= late_end:
         return {"action": "stop", "reason": "window_closed"}
+
+    complete = scan_is_complete(progress)
+    scored = latest_scored_batch(progress)
+
+    def close_or_wait() -> dict:
+        if scored is not None and now < scored + FINALIZE_GAP:
+            return _wait_action(now, scored + FINALIZE_GAP, started_at)
+        return {"action": "finalize", "reason": "complete"}
+
+    if now >= cap_at:
+        if not complete:
+            return {"action": "stop", "reason": "incomplete"}
+        return close_or_wait()
+    if complete:
+        return close_or_wait()
     if now >= started_at + JOB_BUDGET:
         return {"action": "handoff", "reason": "job_time"}
     last = latest_attempt(progress)
     allowed = now if last is None else last + BATCH_GAP
-    if allowed >= finalize_at:
-        return _wait_action(now, finalize_at, started_at)
+    if allowed >= cap_at:
+        return _wait_action(now, cap_at, started_at)
     if now < allowed:
         return _wait_action(now, allowed, started_at)
     return {"action": "batch", "reason": "due"}
@@ -313,7 +338,7 @@ def parse_cli():
         "--mode",
         choices=("batch", "finalize", "session"),
         default="",
-        help="batch 只掃一班；finalize 收尾、排名、送 LINE；session 走到 23:00 才收尾",
+        help="batch 只掃一班；finalize 收尾、排名、送 LINE；session 掃到完成，最晚次日 02:00",
     )
     parser.add_argument(
         "--spot-check",
@@ -988,24 +1013,28 @@ def run_finalize(client: FinMindClient, signal: date, now: datetime, *, dry_run:
     if not summary["ranked"]:
         messages = build_incomplete_message(signal, counts)
         payload = build_payload(
-            signal, counts, [], dry_run=dry_run, official=official, reason="incomplete"
+            signal, counts, [], dry_run=True, official=False, reason="incomplete"
         )
         payload["partial_pass_count"] = summary["gate_pass"]
         payload["unscanned_ids"] = summary["unscanned_ids"]
-        publish(signal, payload, messages, official=official, top=[])
-    else:
-        reason = "ok" if top else "no_pass"
-        messages = build_messages(signal, counts, top)
-        payload = build_payload(
-            signal, counts, top, dry_run=dry_run, official=official, reason=reason
-        )
-        payload["unscanned_ids"] = summary["unscanned_ids"]
-        publish(signal, payload, messages, official=official, top=top)
-    if dry_run or not official:
-        print("\n不發送 LINE（dry-run 或不是正式收尾）", flush=True)
+        publish(signal, payload, messages, official=False, top=[])
+        print("\n掃描未完成，不發送 LINE，也不記成已送出", flush=True)
         return
-    if progress.get("line_sent_at"):
-        print("\nLINE 已送過，不再發送", flush=True)
+    reason = "ok" if top else "no_pass"
+    messages = build_messages(signal, counts, top)
+    payload = build_payload(
+        signal, counts, top, dry_run=dry_run, official=official, reason=reason
+    )
+    payload["unscanned_ids"] = summary["unscanned_ids"]
+    publish(signal, payload, messages, official=official, top=top)
+    already_sent = bool(progress.get("line_sent_at"))
+    if not should_send_line(
+        ranked=True,
+        dry_run=dry_run,
+        official=official,
+        already_sent=already_sent,
+    ):
+        print("\n不發送 LINE（dry-run 或不是正式收尾）", flush=True)
         return
     send_line(messages)
     progress["line_sent_at"] = taipei_now().isoformat()
@@ -1025,7 +1054,7 @@ def run_session(event: str, dry_run: bool, requested: str, *, sleep=time.sleep, 
     if signal is None:
         return
     print(
-        f"晚間場次 {signal.isoformat()}：14:30–22:30 只分批，23:00 才可能送 LINE",
+        f"晚間場次 {signal.isoformat()}：18:30 起每小時一班，掃完才送 LINE，最晚次日 02:00",
         flush=True,
     )
     on_github = event in {"schedule", "workflow_dispatch", "push"}
@@ -1150,7 +1179,7 @@ def main() -> None:
         run_spot_check(client, args.spot_check, signal, names)
         return
     mode = (args.mode or os.environ.get("SCAN_MODE", "")).strip().lower() or "finalize"
-    # push 只能走進晚間場次。場次在 23:00 以前不會收尾，因此不會提早送 LINE。
+    # push 只能走進晚間場次。未掃完不會收尾，因此不會提早送 LINE。
     if event == "push":
         mode = "session"
     if mode not in {"batch", "finalize", "session"}:
