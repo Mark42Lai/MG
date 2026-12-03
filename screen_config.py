@@ -114,12 +114,11 @@ UNITS = {
 # FinMind 免費會員（有 token）每小時 600 次。沒有 token 約 300 次。
 # 文件：https://finmind.github.io/  （600/hour free registered token）
 FREE_TIER_HOURLY_LIMIT = 600
-# 每班整點半只用這麼多，把餘額留給 30 分鐘後的 23:00 收尾，也留給清單與重試。
-# 22:30 用完 450 次時，23:00 若仍落在同一個 60 分鐘視窗，最多再花 FINALIZER_RETRY_BUDGET。
-# 450 + 100 = 550，低於 600。想加大單班，先確認不會和下一班重疊。
+# 每班只用這麼多。若 30 分鐘後就要收尾，450+100 仍低於每小時 600。
+# 450 + 100 = 550。想加大單班，先確認不會和下一班或收尾重疊。
 BATCH_REQUEST_BUDGET = 450
 FINALIZER_RETRY_BUDGET = 100
-# 未掃描超過全體的這個比例，23:00 只報告缺了多少，不把不完整名單當成前 10。
+# 未掃描超過全體的這個比例，就不排名、不送 LINE，下一小時繼續掃。
 UNSCANNED_RANK_FRACTION = 0.10
 # 同一筆資料隔夜可沿用，不必每晚重抓。本益比每天變，不進這個快取。
 STATEMENT_CACHE_DAYS = 75          # 資產負債表、損益、現金流量
@@ -128,7 +127,7 @@ REVENUE_CACHE_DAYS = 28            # 月營收大約一個月抓一次
 DIVIDEND_CACHE_DAYS = 300          # 股利政策大約一年抓一次
 REQUEST_PAUSE_SECONDS = 0.15
 QUOTA_WAIT_SECONDS = 60
-# 分批時不要在同一班裡空等額度恢復，否則會擋住下一班和 23:00 收尾。
+# 分批時不要在同一班裡空等額度恢復，否則會擋住下一班和收尾。
 BATCH_QUOTA_WAIT_BUDGET_SECONDS = 0
 QUOTA_WAIT_BUDGET_SECONDS = 60
 
