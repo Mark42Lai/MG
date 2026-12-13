@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import scan_state
 import gsr_scanner
@@ -66,7 +67,7 @@ class SessionPlanTests(unittest.TestCase):
         self.assertIn(("batch", 22, 30), actions)
         self.assertNotIn("finalize", [action for action, _hour, _minute in actions])
 
-    def test_incomplete_scan_keeps_going_past_2300_and_stops_at_0200_without_finalize(self):
+    def test_incomplete_scan_keeps_going_past_0200_and_stops_at_0600_without_finalize(self):
         started = at(18, 30)
         progress = scan_state.fresh_progress(SIGNAL)
         mark_incomplete(progress)
@@ -74,8 +75,17 @@ class SessionPlanTests(unittest.TestCase):
         at_eleven = gsr_scanner.plan_session(at(23, 0), progress, SIGNAL, started_at=started)
         self.assertIn(at_eleven["action"], {"batch", "sleep"})
         self.assertNotEqual(at_eleven["action"], "finalize")
+        # 18:30 那一班會在 5 小時後交接。接上的班才走得到 02:30。
+        continued = at(23, 40)
+        still_open = gsr_scanner.plan_session(
+            at(2, 30, date(2026, 12, 3)), progress, SIGNAL, started_at=continued
+        )
+        self.assertEqual(still_open["action"], "batch")
         capped = gsr_scanner.plan_session(
-            at(2, 0, date(2026, 12, 3)), progress, SIGNAL, started_at=started
+            at(*gsr_scanner.SCAN_CAP, day=date(2026, 12, 3)),
+            progress,
+            SIGNAL,
+            started_at=continued,
         )
         self.assertEqual(capped, {"action": "stop", "reason": "incomplete"})
         self.assertFalse(gsr_scanner.should_send_line(
@@ -168,10 +178,131 @@ class SessionPlanTests(unittest.TestCase):
 
     def test_batch_budget_stays_under_the_free_hourly_limit(self):
         self.assertEqual(gsr_scanner.cfg.BATCH_REQUEST_BUDGET, 450)
+        self.assertEqual(gsr_scanner.cfg.FINALIZER_RETRY_BUDGET, 100)
         self.assertLessEqual(
             gsr_scanner.cfg.BATCH_REQUEST_BUDGET + gsr_scanner.cfg.FINALIZER_RETRY_BUDGET,
             gsr_scanner.cfg.FREE_TIER_HOURLY_LIMIT,
         )
+
+    def test_finished_book_finalizes_at_0100_or_0200_without_waiting_for_the_cap(self):
+        progress = scan_state.fresh_progress(SIGNAL)
+        mark_complete(progress)
+        morning = date(2026, 12, 3)
+        scan_state.record_batch(progress, when=at(0, 30, morning), requests=10, status="partial")
+        waiting = gsr_scanner.plan_session(
+            at(0, 45, morning), progress, SIGNAL, started_at=at(23, 40)
+        )
+        self.assertEqual(waiting["action"], "sleep")
+        self.assertEqual(waiting["until"], at(1, 0, morning))
+        opened = gsr_scanner.plan_session(
+            at(1, 0, morning), progress, SIGNAL, started_at=at(23, 40)
+        )
+        self.assertEqual(opened["action"], "finalize")
+        scan_state.record_batch(progress, when=at(1, 40, morning), requests=10, status="partial")
+        at_two = gsr_scanner.plan_session(
+            at(2, 10, morning), progress, SIGNAL, started_at=at(23, 40)
+        )
+        self.assertEqual(at_two["action"], "finalize")
+        self.assertLess(at(2, 10, morning), at(*gsr_scanner.SCAN_CAP, day=morning))
+
+    def test_small_rankable_tail_still_finalizes_on_the_hour(self):
+        progress = scan_state.fresh_progress(SIGNAL)
+        progress["universe"] = [f"{index:04d}" for index in range(1000)]
+        for index in range(40, 1000):
+            progress["stocks"][f"{index:04d}"] = {"settled": True, "kind": "not_breakout"}
+        self.assertTrue(gsr_scanner.scan_is_complete(progress))
+        self.assertTrue(gsr_scanner.finalizer_can_finish(progress))
+        morning = date(2026, 12, 3)
+        scan_state.record_batch(progress, when=at(1, 30, morning), requests=450, status="partial")
+        decision = gsr_scanner.plan_session(
+            at(2, 0, morning), progress, SIGNAL, started_at=at(23, 40)
+        )
+        self.assertEqual(decision["action"], "finalize")
+
+    def test_tail_larger_than_the_finalizer_keeps_batching_after_0200(self):
+        """2026-12-10 那晚收尾只剩 100 次，補不完大約 120 檔。這種尾巴要再排整班。"""
+        progress = scan_state.fresh_progress(SIGNAL)
+        progress["universe"] = [f"{index:04d}" for index in range(2000)]
+        pending = 150
+        for index in range(pending, 2000):
+            progress["stocks"][f"{index:04d}"] = {"settled": True, "kind": "not_breakout"}
+        self.assertTrue(gsr_scanner.scan_is_complete(progress))
+        self.assertFalse(gsr_scanner.finalizer_can_finish(progress))
+        morning = date(2026, 12, 3)
+        started = at(0, 10, morning)
+        scan_state.record_batch(progress, when=at(1, 30, morning), requests=450, status="partial")
+        before_gap = gsr_scanner.plan_session(
+            at(2, 0, morning), progress, SIGNAL, started_at=started
+        )
+        self.assertEqual(before_gap["action"], "sleep")
+        self.assertEqual(before_gap["until"], at(2, 30, morning))
+        extra = gsr_scanner.plan_session(
+            at(2, 30, morning), progress, SIGNAL, started_at=started
+        )
+        self.assertEqual(extra["action"], "batch")
+        scan_state.record_batch(progress, when=at(2, 30, morning), requests=450, status="partial")
+        later = gsr_scanner.plan_session(
+            at(3, 30, morning), progress, SIGNAL, started_at=started
+        )
+        self.assertEqual(later["action"], "batch")
+        for index in range(pending):
+            progress["stocks"][f"{index:04d}"] = {"settled": True, "kind": "not_breakout"}
+        scan_state.record_batch(progress, when=at(3, 30, morning), requests=450, status="ok")
+        waiting = gsr_scanner.plan_session(
+            at(3, 40, morning), progress, SIGNAL, started_at=started
+        )
+        self.assertEqual(waiting["action"], "sleep")
+        self.assertEqual(waiting["until"], at(4, 0, morning))
+        done = gsr_scanner.plan_session(
+            at(4, 0, morning), progress, SIGNAL, started_at=started
+        )
+        self.assertEqual(done["action"], "finalize")
+        self.assertLess(at(4, 0, morning), at(*gsr_scanner.SCAN_CAP, day=morning))
+
+    def test_rankable_tail_still_finalizes_at_the_cap_so_the_report_goes_out(self):
+        progress = scan_state.fresh_progress(SIGNAL)
+        progress["universe"] = [f"{index:04d}" for index in range(2000)]
+        for index in range(150, 2000):
+            progress["stocks"][f"{index:04d}"] = {"settled": True, "kind": "not_breakout"}
+        morning = date(2026, 12, 3)
+        scan_state.record_batch(progress, when=at(5, 20, morning), requests=450, status="partial")
+        capped = gsr_scanner.plan_session(
+            at(*gsr_scanner.SCAN_CAP, day=morning),
+            progress,
+            SIGNAL,
+            started_at=at(4, 50, morning),
+        )
+        self.assertEqual(capped["action"], "finalize")
+        self.assertTrue(gsr_scanner.should_send_line(
+            ranked=True, dry_run=False, official=True, already_sent=False
+        ))
+
+    def test_cap_and_finalize_gap_finish_before_0800_taipei(self):
+        morning = date(2026, 12, 3)
+        cap = at(*gsr_scanner.SCAN_CAP, day=morning)
+        deadline = at(*gsr_scanner.REPORT_DEADLINE, day=morning)
+        self.assertEqual((cap.hour, cap.minute), (6, 0))
+        self.assertEqual((deadline.hour, deadline.minute), (8, 0))
+        self.assertLess(cap + gsr_scanner.FINALIZE_GAP, deadline)
+        # 週五夜的 06:00 台北仍是 UTC 週五，cron 1-5 會響；08:00 台北已是 UTC 週六。
+        friday_cap = at(6, 0, date(2026, 12, 5))
+        self.assertEqual(friday_cap.astimezone(timezone.utc).isoweekday(), 5)
+        self.assertEqual(
+            (friday_cap.astimezone(timezone.utc).hour, friday_cap.astimezone(timezone.utc).minute),
+            (22, 0),
+        )
+        missed = at(8, 0, date(2026, 12, 5)).astimezone(timezone.utc)
+        self.assertEqual(missed.isoweekday(), 6)
+        self.assertEqual((missed.hour, missed.minute), (0, 0))
+
+    def test_workflow_cron_matches_the_taipei_window(self):
+        workflow = Path(__file__).resolve().parents[0] / ".github" / "workflows" / "tw_breakout_schedule.yml"
+        text = workflow.read_text(encoding="utf-8")
+        self.assertIn("cron: '30 10-21 * * 1-5'", text)
+        self.assertIn("cron: '15 11-21 * * 1-5'", text)
+        self.assertIn("cron: '0 22 * * 1-5'", text)
+        self.assertNotIn("10-17", text)
+        self.assertNotIn("cron: '0 18 * * 1-5'", text)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
   API_TOKEN, LINE_TOKEN, LINE_USER_ID  來自 GitHub Actions secrets
   DRY_RUN=1                            只印訊息，不發送 LINE
   SCAN_TRADE_DATE=YYYY-MM-DD           指定交易日
-  SCAN_MODE=session|batch|finalize     session 從 18:30 掃到完成，最晚次日 02:00
+  SCAN_MODE=session|batch|finalize     session 從 18:30 掃到完成，最晚次日 06:00
   SCAN_REQUEST_FILE                    push 時讀 scan_request.json 的交易日
   TOP10_JSON_PATH                      結果 JSON 寫入這個路徑（不要提交到 git）
 """
@@ -172,9 +172,16 @@ BATCH_GAP = timedelta(minutes=60)
 FINALIZE_GAP = timedelta(minutes=30)
 # 留在 6 小時上限內，把還沒走到的班交給下一輪，而不是被 Actions 直接殺掉。
 JOB_BUDGET = timedelta(minutes=300)
-# 日線 17:30 更新，一小時後開掃。未掃完不在 23:00 收尾，最晚收到次日 02:00。
+# 日線 17:30 更新，一小時後開掃。未掃完不在 23:00 收尾。
+# 整本掃完，或剩下的檔數收尾班（100 次，先扣 1 次確認交易日）補得完，就立刻收尾送 LINE。
+# 慢的晚上若 02:00 還剩一百多檔，繼續每小時一班，不要拿收尾預算硬掃。
+# 硬截止是次日 06:00（台北）。收尾再加 30 分鐘間隔仍早於 08:00。
+# 08:00 台北是次日 00:00 UTC，週五那班的 cron 會落在週六，所以截止放在 06:00
+# （22:00 UTC，仍是週五）而不是 08:00。
 SCAN_START = (18, 30)
-SCAN_CAP = (2, 0)
+SCAN_CAP = (6, 0)
+# 報告必須在這個時間前送出。截止刻意早於它，留下收尾間隔。
+REPORT_DEADLINE = (8, 0)
 
 
 def as_taipei(now: datetime) -> datetime:
@@ -237,6 +244,16 @@ def scan_is_complete(progress: dict) -> bool:
     return bool(scan_state.summarize(progress)["ranked"])
 
 
+def finalizer_can_finish(progress: dict) -> bool:
+    """收尾先花 1 次確認交易日，剩下的預算要蓋得住未掃描檔數。
+
+    超過就再排一整班（450 次），不要在每小時 600 次的上限裡把收尾預算加大。
+    """
+    pending = len(scan_state.pending_ids(progress))
+    capacity = max(0, cfg.FINALIZER_RETRY_BUDGET - 1)
+    return pending <= capacity
+
+
 def should_send_line(*, ranked: bool, dry_run: bool, official: bool, already_sent: bool) -> bool:
     """未完成的掃描不送 LINE，也不會走到寫入 line_sent_at 的那一步。"""
     return bool(ranked and official and not dry_run and not already_sent)
@@ -289,7 +306,12 @@ def _wait_action(now: datetime, until: datetime, started_at: datetime) -> dict:
 
 
 def plan_session(now: datetime, progress: dict, signal: date, *, started_at: datetime) -> dict:
-    """下一動。未掃完就每小時再掃一班；完成後才收尾。未完成不送 LINE。"""
+    """下一動。未掃完就每小時再掃一班。
+
+    剩下的檔數收尾班補得完才提早收尾，所以 01:00、02:00 掃完會照常送 LINE。
+    未掃描仍超過收尾預算時，02:00 之後繼續每小時一班，最晚到次日 06:00。
+    到了截止，未掃描不超過 10% 仍收尾送 LINE；超過 10% 就停止且不送。
+    """
     now = as_taipei(now)
     started_at = as_taipei(started_at)
     if signal.weekday() >= 5:
@@ -317,7 +339,7 @@ def plan_session(now: datetime, progress: dict, signal: date, *, started_at: dat
         if not complete:
             return {"action": "stop", "reason": "incomplete"}
         return close_or_wait()
-    if complete:
+    if complete and finalizer_can_finish(progress):
         return close_or_wait()
     if now >= started_at + JOB_BUDGET:
         return {"action": "handoff", "reason": "job_time"}
@@ -338,7 +360,7 @@ def parse_cli():
         "--mode",
         choices=("batch", "finalize", "session"),
         default="",
-        help="batch 只掃一班；finalize 收尾、排名、送 LINE；session 掃到完成，最晚次日 02:00",
+        help="batch 只掃一班；finalize 收尾、排名、送 LINE；session 掃到完成，最晚次日 06:00",
     )
     parser.add_argument(
         "--spot-check",
@@ -1054,7 +1076,7 @@ def run_session(event: str, dry_run: bool, requested: str, *, sleep=time.sleep, 
     if signal is None:
         return
     print(
-        f"晚間場次 {signal.isoformat()}：18:30 起每小時一班，掃完才送 LINE，最晚次日 02:00",
+        f"晚間場次 {signal.isoformat()}：18:30 起每小時一班，掃完才送 LINE，最晚次日 06:00",
         flush=True,
     )
     on_github = event in {"schedule", "workflow_dispatch", "push"}
