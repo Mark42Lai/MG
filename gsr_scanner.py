@@ -310,7 +310,7 @@ def plan_session(now: datetime, progress: dict, signal: date, *, started_at: dat
 
     剩下的檔數收尾班補得完才提早收尾，所以 01:00、02:00 掃完會照常送 LINE。
     未掃描仍超過收尾預算時，02:00 之後繼續每小時一班，最晚到次日 06:00。
-    到了截止，未掃描不超過 10% 仍收尾送 LINE；超過 10% 就停止且不送。
+    到了截止，未掃描不超過 10% 仍收尾送 LINE；超過 10% 則以 status: partial 收尾且不送 LINE。
     """
     now = as_taipei(now)
     started_at = as_taipei(started_at)
@@ -318,6 +318,8 @@ def plan_session(now: datetime, progress: dict, signal: date, *, started_at: dat
         return {"action": "stop", "reason": "weekend"}
     if progress.get("line_sent_at"):
         return {"action": "stop", "reason": "already_sent"}
+    if progress.get("partial_published_at"):
+        return {"action": "stop", "reason": "partial_published"}
 
     window_start = taipei_at(signal, *SCAN_START)
     cap_at = taipei_at(signal + timedelta(days=1), *SCAN_CAP)
@@ -337,7 +339,7 @@ def plan_session(now: datetime, progress: dict, signal: date, *, started_at: dat
 
     if now >= cap_at:
         if not complete:
-            return {"action": "stop", "reason": "incomplete"}
+            return {"action": "finalize", "reason": "partial"}
         return close_or_wait()
     if complete and finalizer_can_finish(progress):
         return close_or_wait()
@@ -572,6 +574,40 @@ def result_path(signal: date) -> str:
         return override
     directory = os.environ.get("RUNNER_TEMP") or os.environ.get("TMPDIR") or "/tmp"
     return os.path.join(directory, f"top10-{signal.strftime('%Y%m%d')}.json")
+
+
+def coverage_fields(summary, *, status, gap_reason=None):
+    processed = int(summary.get("settled") or 0)
+    total = int(summary.get("universe") or 0)
+    ratio = (processed / total) if total else 0.0
+    return {
+        "status": status,
+        "coverage": {
+            "processed": processed,
+            "total": total,
+            "ratio": ratio,
+            "scanned": processed,
+            "pct": round(ratio * 100, 2),
+        },
+        "gap_reason": gap_reason,
+        "generated_at": taipei_now().isoformat(timespec="seconds"),
+    }
+
+
+def partial_gap_reason(signal, summary, now):
+    processed = int(summary.get("settled") or 0)
+    total = int(summary.get("universe") or 0)
+    unscanned = int(summary.get("unscanned") or 0)
+    ratio = (processed / total) if total else 0.0
+    pct = round(ratio * 100, 2)
+    sample = list(summary.get("unscanned_ids") or [])[:20]
+    sample_text = "、".join(sample) if sample else "無"
+    return (
+        f"台北 06:00 截止時掃描未完成：已處理 {processed}/{total}（{pct}%），"
+        f"未掃描 {unscanned} 檔。交易日 {signal.isoformat()}，"
+        f"當時 {as_taipei(now).isoformat(timespec='seconds')}。"
+        f"未掃描代號（前 20）：{sample_text}"
+    )
 
 
 def publish(signal: date, payload: dict, messages: list[str], *, official: bool, top: list[dict]) -> str:
@@ -987,7 +1023,7 @@ def run_batch(client: FinMindClient, signal: date, now: datetime) -> None:
         )
 
 
-def run_finalize(client: FinMindClient, signal: date, now: datetime, *, dry_run: bool, official: bool) -> None:
+def run_finalize(client: FinMindClient, signal: date, now: datetime, *, dry_run: bool, official: bool, partial_ok: bool = False) -> None:
     root = state_root()
     if not session_exists(client, signal):
         print(f"ℹ️ {signal.isoformat()} 不是台股交易日或尚無收盤，不發送 LINE", flush=True)
@@ -1033,12 +1069,43 @@ def run_finalize(client: FinMindClient, signal: date, now: datetime, *, dry_run:
         for batch in summary["batches"]
     ]
     if not summary["ranked"]:
+        if partial_ok and summary["universe"] > 0 and has_scored_batch(progress):
+            top = screen.select_top(summary["passed"])
+            counts["shown"] = len(top)
+            counts["partial"] = True
+            reason = "partial" if top else "partial_no_pass"
+            messages = build_messages(signal, counts, top)
+            payload = build_payload(
+                signal, counts, top, dry_run=dry_run, official=False, reason=reason
+            )
+            payload["partial_pass_count"] = summary["gate_pass"]
+            payload["unscanned_ids"] = summary["unscanned_ids"]
+            payload.update(
+                coverage_fields(
+                    summary,
+                    status="partial",
+                    gap_reason=partial_gap_reason(signal, summary, now),
+                )
+            )
+            publish(signal, payload, messages, official=not dry_run and official, top=top)
+            if not dry_run:
+                progress["partial_published_at"] = taipei_now().isoformat()
+                scan_state.save_state(root, progress, fundamentals)
+            print("\n掃描未完成，輸出 partial 名單，不發送 LINE", flush=True)
+            return
         messages = build_incomplete_message(signal, counts)
         payload = build_payload(
             signal, counts, [], dry_run=True, official=False, reason="incomplete"
         )
         payload["partial_pass_count"] = summary["gate_pass"]
         payload["unscanned_ids"] = summary["unscanned_ids"]
+        payload.update(
+            coverage_fields(
+                summary,
+                status="partial",
+                gap_reason=partial_gap_reason(signal, summary, now),
+            )
+        )
         publish(signal, payload, messages, official=False, top=[])
         print("\n掃描未完成，不發送 LINE，也不記成已送出", flush=True)
         return
@@ -1048,6 +1115,16 @@ def run_finalize(client: FinMindClient, signal: date, now: datetime, *, dry_run:
         signal, counts, top, dry_run=dry_run, official=official, reason=reason
     )
     payload["unscanned_ids"] = summary["unscanned_ids"]
+    if summary["unscanned"] > 0:
+        payload.update(
+            coverage_fields(
+                summary,
+                status="partial",
+                gap_reason=partial_gap_reason(signal, summary, now),
+            )
+        )
+    else:
+        payload.update(coverage_fields(summary, status="complete", gap_reason=None))
     publish(signal, payload, messages, official=official, top=top)
     already_sent = bool(progress.get("line_sent_at"))
     if not should_send_line(
@@ -1129,7 +1206,11 @@ def run_session(event: str, dry_run: bool, requested: str, *, sleep=time.sleep, 
         if progress.get("line_sent_at"):
             print("LINE 已送過，不再發送", flush=True)
             return
-        if not has_scored_batch(progress):
+        partial_ok = decision.get("reason") == "partial"
+        if partial_ok and progress.get("partial_published_at"):
+            print("partial 名單已輸出，不再重複", flush=True)
+            return
+        if not partial_ok and not has_scored_batch(progress):
             market_open = session_exists(
                 client_for(cfg.FINALIZER_RETRY_BUDGET), signal
             )
@@ -1145,6 +1226,7 @@ def run_session(event: str, dry_run: bool, requested: str, *, sleep=time.sleep, 
             now,
             dry_run=dry_run or event == "",
             official=not dry_run and event != "",
+            partial_ok=partial_ok,
         )
         return
 
