@@ -67,7 +67,7 @@ class SessionPlanTests(unittest.TestCase):
         self.assertIn(("batch", 22, 30), actions)
         self.assertNotIn("finalize", [action for action, _hour, _minute in actions])
 
-    def test_incomplete_scan_keeps_going_past_0200_and_stops_at_0600_without_finalize(self):
+    def test_incomplete_scan_keeps_going_past_0200_and_finalizes_partial_at_0600(self):
         started = at(18, 30)
         progress = scan_state.fresh_progress(SIGNAL)
         mark_incomplete(progress)
@@ -87,7 +87,7 @@ class SessionPlanTests(unittest.TestCase):
             SIGNAL,
             started_at=continued,
         )
-        self.assertEqual(capped, {"action": "stop", "reason": "incomplete"})
+        self.assertEqual(capped, {"action": "finalize", "reason": "partial"})
         self.assertFalse(gsr_scanner.should_send_line(
             ranked=False, dry_run=False, official=True, already_sent=False
         ))
